@@ -1,5 +1,7 @@
 [MASTER]
-jobs = 0
+# One process. jobs=0 spawns workers via dill, and dill 0.4.x still reads
+# code.co_lnotab, which Python 3.15 removed.
+jobs = 1
 persistent = yes
 # Ignore generated, vendored, and non-package trees.
 ignore =
