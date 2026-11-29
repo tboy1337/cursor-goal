@@ -616,7 +616,9 @@ def _validation_timeout_result(
 def _validation_spawn_kwargs() -> dict[str, int | bool]:
     """Put the child in its own process group so a timeout can kill the tree."""
     if os.name == "nt":
-        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        # POSIX type stubs omit this Windows-only flag.
+        flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": flag}
     return {"start_new_session": True}
 
 

@@ -10,6 +10,7 @@ import sys
 import threading
 from ctypes import wintypes
 from pathlib import Path
+from typing import Any
 
 from cursor_goal.logging_config import get_logger
 from cursor_goal.native_path import windows_system_root_file
@@ -116,11 +117,23 @@ def _windows_os_identity() -> str | None:
         return None
 
 
-def _sid_libraries() -> tuple[ctypes.WinDLL, ctypes.WinDLL] | None:
+def load_win_dll(name: str) -> Any:
+    """Load *name* with ``ctypes.WinDLL``.
+
+    POSIX CPython and its type stubs omit ``WinDLL``. Callers treat
+    ``AttributeError`` as "no Win32 loader".
+    """
+    loader = getattr(ctypes, "WinDLL", None)
+    if not callable(loader):
+        raise AttributeError("ctypes.WinDLL is unavailable")
+    return loader(name, use_last_error=True)
+
+
+def _sid_libraries() -> tuple[Any, Any] | None:
     """Bind advapi32/kernel32 SID helpers, or None when they are unavailable."""
     try:
-        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32 = load_win_dll("advapi32")
+        kernel32 = load_win_dll("kernel32")
         advapi32.OpenProcessToken.argtypes = [
             wintypes.HANDLE,
             wintypes.DWORD,
@@ -137,7 +150,7 @@ def _sid_libraries() -> tuple[ctypes.WinDLL, ctypes.WinDLL] | None:
 
 
 def _sid_text_from_token(
-    advapi32: ctypes.WinDLL, kernel32: ctypes.WinDLL, token: wintypes.HANDLE
+    advapi32: Any, kernel32: Any, token: wintypes.HANDLE
 ) -> str | None:
     """Convert a process token to an ``S-`` SID string."""
     needed = wintypes.DWORD(0)

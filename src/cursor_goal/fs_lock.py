@@ -6,7 +6,7 @@ import logging
 import os
 import sys
 import time
-from typing import IO
+from typing import IO, Any, cast
 
 logger = logging.getLogger("cursor_goal.fs_lock")
 _LOCK_CONTENTION_ERRNOS = {13, 36}
@@ -54,7 +54,9 @@ def _lock_acquire_windows(handle: IO[bytes], timeout_sec: float) -> None:
     while True:
         try:
             _ensure_windows_lock_byte(handle)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            # POSIX stubs omit msvcrt.locking / LK_NBLCK.
+            win_crt = cast(Any, msvcrt)
+            win_crt.locking(handle.fileno(), win_crt.LK_NBLCK, 1)
             return
         except OSError as exc:
             if not _lock_contention(exc):
@@ -100,7 +102,8 @@ def try_lock_acquire(handle: IO[bytes]) -> bool:
             import msvcrt  # isort: skip  # pylint: disable=import-outside-toplevel
 
             _ensure_windows_lock_byte(handle)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            win_crt = cast(Any, msvcrt)
+            win_crt.locking(handle.fileno(), win_crt.LK_NBLCK, 1)
         else:
             import fcntl  # isort: skip  # pylint: disable=import-outside-toplevel
 
@@ -118,7 +121,8 @@ def lock_release(handle: IO[bytes]) -> None:
 
         try:
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            win_crt = cast(Any, msvcrt)
+            win_crt.locking(handle.fileno(), win_crt.LK_UNLCK, 1)
         except OSError as exc:
             logger.debug("Windows unlock failed: %s", exc)
     else:

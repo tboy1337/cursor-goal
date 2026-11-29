@@ -19,6 +19,7 @@ from cursor_goal.logging_config import get_logger
 from cursor_goal.native_path import native_path, path_str_is_absolute
 from cursor_goal.win_acl import failure_reason as _acl_failure_reason
 from cursor_goal.win_acl import harden_windows_acl as _harden_windows_acl
+from cursor_goal.win_acl import load_win_dll
 
 logger = get_logger("cursor_goal.path_trust")
 
@@ -66,7 +67,7 @@ def _kernel32_dll() -> Any | None:
     if type(kernel).__name__ != "WinDLL":
         return kernel
     try:
-        return ctypes.WinDLL("kernel32", use_last_error=True)
+        return load_win_dll("kernel32")
     except (AttributeError, OSError):
         return kernel
 

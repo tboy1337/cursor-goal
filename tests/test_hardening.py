@@ -2128,6 +2128,16 @@ def test_kernel32_dll_honors_fakes_and_load_errors(
     assert isinstance(path_trust._kernel32_dll(), WinDLL)
 
 
+def test_load_win_dll_reports_missing_loader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cursor_goal import win_acl
+
+    monkeypatch.delattr(win_acl.ctypes, "WinDLL", raising=False)
+    with pytest.raises(AttributeError, match="WinDLL"):
+        win_acl.load_win_dll("kernel32")
+
+
 def test_single_line_filter_scrubs_dict_args() -> None:
     record = logging.LogRecord(
         "cursor_goal", logging.INFO, __file__, 1, "a\nb", None, None

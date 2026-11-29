@@ -27,6 +27,7 @@ from cursor_goal.logging_config import get_logger
 from cursor_goal.native_path import windows_system_root_file
 from cursor_goal.state import atomic_write_text, data_dir, goal_lock
 from cursor_goal.state import now_iso as _now_iso
+from cursor_goal.win_acl import load_win_dll
 
 logger = get_logger("cursor_goal.wake_process")
 
@@ -122,7 +123,7 @@ def _kernel32_for_liveness() -> Any | None:
     if type(kernel).__name__ != "WinDLL":
         return kernel
     try:
-        isolated = ctypes.WinDLL("kernel32", use_last_error=True)
+        isolated = load_win_dll("kernel32")
     except (AttributeError, OSError):
         return kernel
     _bind_kernel32_liveness(isolated)
