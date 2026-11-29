@@ -51,7 +51,7 @@ Describe 'Get-GoalPsLiteral' {
 }
 
 Describe 'Find-GoalPython' {
-    It 'returns a Python 3.12+ interpreter on this machine' {
+    It 'returns a Python 3.11+ interpreter on this machine' {
         $py = Find-GoalPython
         $py | Should -Not -BeNullOrEmpty
         $py.Exe | Should -Match '\.exe$|python'
@@ -125,10 +125,10 @@ Describe 'Write-GoalStopHookCmd' {
             $body.Contains($py) | Should -BeTrue
             $body | Should -Not -Match ' -3 '
             $body | Should -Match 'goto :use_cgp'
-            $body | Should -Match '%CGP%'
+            $body | Should -Match '!CGP!'
             $body | Should -Match 'must be an absolute path'
-            $body | Should -Match 'is not Python 3\.12\+'
-            $body | Should -Match 'findstr /R'
+            $body | Should -Match 'is not Python 3\.11\+'
+            $body | Should -Match 'DisableDelayedExpansion'
             $body | Should -Match 'unsafe cmd metacharacters'
         }
         finally {
@@ -149,8 +149,8 @@ Describe 'Write-GoalStopHookCmd' {
             $body | Should -Match '"with space"'
             $body | Should -Match 'PYTHONUNBUFFERED=1'
             $body.Contains($py) | Should -BeTrue
-            $body | Should -Match '"%CGP%" -u'
-            $body | Should -Match 'findstr /R'
+            $body | Should -Match '"!CGP!" -u'
+            $body | Should -Match 'DisableDelayedExpansion'
         }
         finally {
             Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
@@ -173,9 +173,9 @@ Describe 'Write-GoalWakeLoopCmd' {
             $body.Contains($runGoal) | Should -BeTrue
             $body | Should -Not -Match 'where py'
             $body | Should -Match 'goto :use_cgp'
-            $body | Should -Match '%CGP%'
+            $body | Should -Match '!CGP!'
             $body | Should -Match 'must be an absolute path'
-            $body | Should -Match 'findstr /R'
+            $body | Should -Match 'DisableDelayedExpansion'
             $body | Should -Match 'unsafe cmd metacharacters'
         }
         finally {
@@ -195,7 +195,7 @@ Describe 'Write-GoalWakeLoopCmd' {
             $body | Should -Match '-3'
             $body | Should -Match '"with space"'
             $body | Should -Match 'wake loop'
-            $body | Should -Match '"%CGP%" -u'
+            $body | Should -Match '"!CGP!" -u'
         }
         finally {
             Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
@@ -343,13 +343,13 @@ Describe 'Invoke-GoalInstall' {
         $cmdBody | Should -Match 'PYTHONUNBUFFERED'
         $cmdBody | Should -Match 'stop_hook\.py'
         $cmdBody | Should -Match 'goto :use_cgp'
-        $cmdBody | Should -Match '%CGP%'
-        $cmdBody | Should -Match 'findstr /R'
+        $cmdBody | Should -Match '!CGP!'
+        $cmdBody | Should -Match 'DisableDelayedExpansion'
         $cmdBody | Should -Match 'unsafe cmd metacharacters'
         $wakeCmd = Get-Content -Raw (Join-Path $installDir 'scripts\wake_loop.cmd')
         $wakeCmd | Should -Match 'goto :use_cgp'
-        $wakeCmd | Should -Match '%CGP%'
-        $wakeCmd | Should -Match 'findstr /R'
+        $wakeCmd | Should -Match '!CGP!'
+        $wakeCmd | Should -Match 'DisableDelayedExpansion'
         Test-Path (Join-Path $installDir 'scripts\.tmp') | Should -BeTrue
         $bytes = [System.IO.File]::ReadAllBytes($hooksPath)
         if ($bytes.Length -ge 3) {
@@ -696,6 +696,8 @@ Describe 'Invoke-GoalUninstall python fallback' {
             $pythonExe = (Find-GoalPython).Exe
             Mock Get-Command {
                 param($Name, $ErrorAction)
+                # Accept -ErrorAction so Get-Command's common parameter binds.
+                $null = $ErrorAction
                 if ($Name -eq 'py') { return $null }
                 if ($Name -eq 'python') {
                     return [pscustomobject]@{ Name = 'python'; Source = $pythonExe }
@@ -847,6 +849,8 @@ Describe 'Invoke-GoalUninstall inline fallback with py launcher unavailable' {
             Remove-Item -Recurse -Force (Join-Path $TempHome '.cursor\skills\cursor-goal\cursor_goal')
             Mock Get-Command {
                 param($Name, $ErrorAction)
+                # Accept -ErrorAction so Get-Command's common parameter binds.
+                $null = $ErrorAction
                 if ($Name -eq 'py') { return $null }
                 if ($Name -eq 'python') {
                     return [pscustomobject]@{ Name = 'python'; Source = $pythonExe }
@@ -895,5 +899,66 @@ Describe 'Invoke-GoalUninstall leaves foreign or backup artifacts as documented'
         $code = Invoke-GoalUninstall -HomeDir $TempHome
         $code | Should -Be 0
         Test-Path -LiteralPath $hooksBak | Should -BeFalse
+    }
+}
+
+Describe 'Test-GoalInstallShouldHold' {
+    AfterEach {
+        Remove-Item Env:CURSOR_GOAL_NO_HOLD -ErrorAction SilentlyContinue
+        Remove-Item Env:CI -ErrorAction SilentlyContinue
+    }
+
+    It 'skips the hold when CURSOR_GOAL_NO_HOLD is set' {
+        $env:CURSOR_GOAL_NO_HOLD = '1'
+        Test-GoalInstallShouldHold | Should -BeFalse
+    }
+
+    It 'skips the hold when CI is true' {
+        $env:CI = 'true'
+        Test-GoalInstallShouldHold | Should -BeFalse
+    }
+
+    It 'returns a boolean when neither skip switch is set' {
+        $held = Test-GoalInstallShouldHold
+        $held | Should -BeOfType ([bool])
+    }
+}
+
+Describe 'Test-GoalBakedText' {
+    It 'rejects a quote before a path is baked into a cmd file' {
+        { Test-GoalBakedText -Value 'C:\bad"path' -Label 'python' } | Should -Throw '*quote*'
+    }
+
+    It 'accepts a normal absolute path' {
+        { Test-GoalBakedText -Value 'C:\Python\python.exe' -Label 'python' } | Should -Not -Throw
+    }
+}
+
+Describe 'Protect-GoalDataDirAcl' {
+    It 'returns 1 when the helper script cannot be written' {
+        $aclHome = Join-Path ([IO.Path]::GetTempPath()) ("cg-acl-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $aclHome | Out-Null
+        try {
+            Mock -CommandName Write-Utf8NoBomFile -MockWith { throw 'disk full' }
+            $python = @{ Exe = 'py'; PrefixArgs = @('-3') }
+            $code = Protect-GoalDataDirAcl -Python $python -PackageRoot $aclHome -TmpDir $aclHome -DataDir $aclHome
+            $code | Should -Be 1
+        }
+        finally {
+            Remove-Item -LiteralPath $aclHome -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Test-GoalManagedAgentFile' {
+    It 'returns false when the agent file cannot be read' {
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ("cg-unread-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        try {
+            Test-GoalManagedAgentFile -Path $dir | Should -BeFalse
+        }
+        finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }

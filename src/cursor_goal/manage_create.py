@@ -56,73 +56,111 @@ def _normalize_workdir(raw: str) -> str:
     return normalize_workdir(raw)
 
 
-# pylint: disable-next=too-many-branches
+class _CreateBuild:
+    """Mutable create-flag accumulator. Frozen into :class:`_CreateArgs`."""
+
+    __slots__ = (
+        "condition",
+        "test_cmd",
+        "budget",
+        "wake_budget",
+        "shell_ok",
+        "workdir",
+        "force",
+        "native",
+    )
+
+    def __init__(self) -> None:
+        self.condition = ""
+        self.test_cmd = ""
+        self.budget = 20
+        self.wake_budget: int | None = None
+        self.shell_ok = False
+        self.workdir = ""
+        self.force = False
+        self.native = False
+
+    def freeze(self) -> _CreateArgs:
+        """Return the immutable create arguments."""
+        return _CreateArgs(
+            condition=self.condition,
+            test_cmd=self.test_cmd,
+            budget=self.budget,
+            wake_budget=self.wake_budget,
+            shell_ok=self.shell_ok,
+            workdir=self.workdir,
+            force=self.force,
+            native=self.native,
+        )
+
+
+def _require_flag_value(args: list[str], index: int, flag: str) -> str:
+    """Return the value following *flag*, or raise ValueError when it is absent."""
+    if index + 1 >= len(args):
+        raise ValueError(f"{flag} requires a value")
+    return args[index + 1]
+
+
+def _apply_valued_create_flag(
+    parsed: _CreateBuild, args: list[str], index: int
+) -> int | None:
+    """Apply a value-taking flag. Return the next index, or None if not one."""
+    arg = args[index]
+    if arg == "--test":
+        parsed.test_cmd = _require_flag_value(args, index, arg)
+        return index + 2
+    if arg == "--budget":
+        parsed.budget = _parse_budget(_require_flag_value(args, index, arg))
+        return index + 2
+    if arg == "--wake-budget":
+        parsed.wake_budget = _parse_budget(
+            _require_flag_value(args, index, arg), label="Wake budget"
+        )
+        return index + 2
+    if arg == "--workdir":
+        parsed.workdir = _require_flag_value(args, index, arg)
+        return index + 2
+    return None
+
+
+def _apply_bool_create_flag(parsed: _CreateBuild, arg: str) -> bool:
+    """Apply a boolean flag. Return False when *arg* is not one of them."""
+    if arg == "--deny-shell":
+        parsed.shell_ok = False
+        return True
+    if arg == "--allow-shell":
+        parsed.shell_ok = True
+        return True
+    if arg == "--force":
+        parsed.force = True
+        return True
+    if arg == "--native":
+        parsed.native = True
+        return True
+    if arg == "--no-native":
+        parsed.native = False
+        return True
+    return False
+
+
 def _parse_create_argv(argv: list[str]) -> _CreateArgs:
     """Parse create CLI flags into a typed args object."""
-    condition = ""
-    test_cmd = ""
-    budget = 20
-    wake_budget: int | None = None
-    shell_ok = False
-    workdir = ""
-    force = False
-    native = False
-
+    parsed = _CreateBuild()
     args = list(argv)
     if args and not args[0].startswith("--"):
-        condition = args.pop(0)
+        parsed.condition = args.pop(0)
 
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if arg == "--test":
-            if i + 1 >= len(args):
-                raise ValueError("--test requires a value")
-            test_cmd = args[i + 1]
-            i += 2
-        elif arg == "--budget":
-            if i + 1 >= len(args):
-                raise ValueError("--budget requires a value")
-            budget = _parse_budget(args[i + 1])
-            i += 2
-        elif arg == "--wake-budget":
-            if i + 1 >= len(args):
-                raise ValueError("--wake-budget requires a value")
-            wake_budget = _parse_budget(args[i + 1], label="Wake budget")
-            i += 2
-        elif arg == "--workdir":
-            if i + 1 >= len(args):
-                raise ValueError("--workdir requires a value")
-            workdir = args[i + 1]
-            i += 2
-        elif arg == "--deny-shell":
-            shell_ok = False
-            i += 1
-        elif arg == "--allow-shell":
-            shell_ok = True
-            i += 1
-        elif arg == "--force":
-            force = True
-            i += 1
-        elif arg == "--native":
-            native = True
-            i += 1
-        elif arg == "--no-native":
-            native = False
-            i += 1
-        else:
-            raise ValueError(f"Unknown argument: {arg}")
-
-    return _CreateArgs(
-        condition=condition,
-        test_cmd=test_cmd,
-        budget=budget,
-        wake_budget=wake_budget,
-        shell_ok=shell_ok,
-        workdir=workdir,
-        force=force,
-        native=native,
-    )
+    index = 0
+    while index < len(args):
+        valued = _apply_valued_create_flag(parsed, args, index)
+        if valued is not None:
+            index = valued
+            continue
+        if _apply_bool_create_flag(parsed, args[index]):
+            index += 1
+            continue
+        raise ValueError(f"Unknown argument: {args[index]}")
+    return parsed.freeze()
 
 
 def _validate_create(args: _CreateArgs) -> str | None:

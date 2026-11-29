@@ -8,6 +8,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from cursor_goal.bounded_io import read_text_capped
 from cursor_goal.eval_evidence import (
     BROAD_CLEAR_MIN_CITED_DIRS,
     BROAD_CLEAR_MIN_CITED_FILES,
@@ -74,7 +75,7 @@ MISSING_AUDIT_CONFIRM = (
     "tree. Work summary is not a substitute."
 )
 _PARSE_RESULT_FLAGS = frozenset({"--allow-cwd", "--confirm"})
-_CONFIRM_PASS_BANNER = (  # nosec B105 — auditor prompt banner, not a password
+_CONFIRM_PASS_BANNER = (  # nosec B105
     "CONFIRM-PASS. A previous remaining-work auditor said CLEAR. That is a "
     "claim, not evidence. You are a new plan-mode chat whose job is to "
     "DISPROVE that the original condition is met. Default to REMAINING. "
@@ -641,10 +642,6 @@ def parse_audit_text(result: str) -> tuple[str, str]:
     return verdict, reason
 
 
-def _usage_parse_result() -> None:
-    _usage_parse_input("parse-result")
-
-
 def _usage_parse_input(command: str) -> None:
     print(
         "[goal-eval] Error: Usage: "
@@ -686,18 +683,12 @@ def _resolve_parse_result_path(raw: str, *, allow_cwd: bool = False) -> Path | N
 
 
 def _read_bytes_capped(path: Path) -> str | None:
+    """Read @file text, refusing symlinks and files over the parse cap."""
     try:
-        data = path.read_bytes()
+        return read_text_capped(path, max_bytes=MAX_PARSE_RESULT_BYTES)
     except OSError as exc:
         print(f"[goal-eval] Error: could not read {path}: {exc}", file=sys.stderr)
         return None
-    if len(data) > MAX_PARSE_RESULT_BYTES:
-        print(
-            f"[goal-eval] Error: file exceeds {MAX_PARSE_RESULT_BYTES} bytes",
-            file=sys.stderr,
-        )
-        return None
-    return data.decode("utf-8", errors="replace")
 
 
 def _read_stdin_capped() -> str | None:

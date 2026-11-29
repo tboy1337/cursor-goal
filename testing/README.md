@@ -10,29 +10,16 @@ continuation, and subagent `Task` behavior cannot be fully exercised by
 
 ## Continuation protocol these tests assume
 
-As of v4.4.0, the continuation story is:
+The current harness (package 5.1.12) continuation story is:
 
-1. **`stop` hook (documented, primary).** Fires at the end of every agent
-   turn; `followup_message` re-prompts the worker. Sequential dual hook
-   entries (marketplace ships both a `cmd` and a `python3` entry) are
-   deduped by `generation_id` so a turn is never double-charged.
-2. **`subagentStop` hook, `matcher: "goal-evaluator"` and
-   `matcher: "goal-auditor"` (documented, primary).** Fires when that
-   subagent completes; `followup_message` nudges the worker to run
-   `eval parse-result` or `eval parse-audit` immediately, without waiting
-   for the end-of-turn `stop` hook. `manage done` still requires CLEAR +
-   YES.
-3. **Wake watchdog (undocumented, best-effort supplement).** A background
-   Shell loop using `notify_on_output`, only useful if you explicitly armed
-   it (`wake arm`/`wake loop`). Cursor may reap idle background shells, so
-   do not rely on wake alone — it is not required for `eval validate` /
-   `prompt` / `spawn-config` to work (see `CURSOR_GOAL_REQUIRE_WAKE=1` in
-   [docs/known-limitations.md](../docs/known-limitations.md) if you want the
-   old hard-refusal behavior when wake is dead).
+1. **Native CreateGoal / UpdateGoal when those tools exist.** `manage create --native` prints `Native continuation: true`. Wake and worker `stop` followups stay off. `--no-native` (or `CURSOR_GOAL_NATIVE=0`) keeps hooks + wake. `manage native-on` records native continuation after a create that omitted `--native`.
+2. **`stop` hook (documented, primary when native is off).** Fires at the end of every agent turn; `followup_message` re-prompts the worker. Sequential dual hook entries (marketplace ships both a `cmd` and a `python3` entry) are deduped by `generation_id` so a turn is never double-charged.
+3. **`subagentStop` hook, `matcher: "goal-evaluator"` and `matcher: "goal-auditor"` (documented; kept even when native is on).** Fires when that subagent completes; `followup_message` nudges the worker to run `eval parse-result` or `eval parse-audit` immediately. `manage done` still requires CLEAR + YES. `manage status` prints `Audit scope:`; that line decides narrow vs broad (confirm-pass).
+4. **Wake watchdog (undocumented, best-effort supplement, hooks path only).** A background Shell loop using `notify_on_output`, only useful if you explicitly armed it (`wake arm` / `wake loop`). Cursor may reap idle background shells, so do not rely on wake alone. `eval validate`, `prompt`, `spawn-config`, `audit-prompt`, and `audit-spawn-config` warn rather than refuse when wake is dead (see `CURSOR_GOAL_REQUIRE_WAKE=1` in [docs/known-limitations.md](../docs/known-limitations.md) for the old hard refusal).
 
-When writing or updating a workload, verify hook-driven continuation (1–2)
-before treating wake as a requirement — most workloads should pass without
-ever arming wake.
+Completion workloads expect a `goal-auditor` CLEAR (`eval parse-audit`) before `goal-evaluator`, then the CLI line `[goal] Goal achieved`. Historical transcripts under `testing/samples/` still show the pre-v5 `goal-manage.sh` launcher; pattern checks keep those filenames.
+
+When writing or updating a workload, verify native or hook-driven continuation before treating wake as a requirement. Most workloads should pass without ever arming wake. Budget-exhaustion workloads must use `--no-native` when CreateGoal is available, because native budgets are advisory.
 
 ## Layout
 
@@ -62,14 +49,16 @@ Pattern checks against captured transcripts (if any are present in
 ./scripts/run-tests.sh
 # or: cd testing && ../scripts/run-tests.sh
 # or a single sample:
-python3 testing/scripts/patterns.py testing/samples/12-goal-with-test.jsonl 12-goal-with-test
+python3 testing/scripts/patterns.py testing/samples/goal-en-subtitle-fix.txt goal-en-subtitle-fix.txt
 ```
 
 Manual workload (in Cursor): open a workload file under `workloads/`, paste
 its `## Prompt` block into a fresh `/cursor-goal` session, and check off
-`## Verification Patterns` against the transcript. Capture the transcript
-into `testing/samples/<workload-id>.jsonl` afterward if you want it to
-become a regression sample (see [`samples/README.md`](samples/README.md)).
+`## Verification Patterns` against the transcript. Captured transcripts
+already in `testing/samples/` are `goal-en-subtitle-fix.txt`,
+`goal-en-subtitle-fix.jsonl`, `goal-video-production.txt`,
+`goal-video-production-full.jsonl`, `goal-website-cards.jsonl`, and
+`goal-website-figures.txt` (see [`samples/README.md`](samples/README.md)).
 
 ## Adding a new workload
 

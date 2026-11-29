@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from cursor_goal import __version__
+from cursor_goal.bounded_io import read_text_capped
 from cursor_goal.logging_config import get_logger
 from cursor_goal.models import (
     EVAL_MODEL_ENV,
@@ -42,7 +43,7 @@ from cursor_goal.win_acl import harden_windows_acl
 logger = get_logger("cursor_goal.doctor")
 
 # Characters that break out of quoted ``"%CGP%"`` usage in .cmd launchers.
-_UNSAFE_CGP_CHARS = frozenset('"&|^<>')
+_UNSAFE_CGP_CHARS = frozenset('"&|^<>%!();\r\n')
 _MARKETPLACE_WALK_MAX_DEPTH = 6
 _MARKETPLACE_WALK_MAX_HOOKS = 40
 
@@ -80,7 +81,7 @@ def _classic_hooks_configured() -> bool | None:
     hooks = _user_home() / ".cursor" / "hooks.json"
     if hooks.is_file():
         try:
-            text = hooks.read_text(encoding="utf-8")
+            text = read_text_capped(hooks)
         except OSError:
             return None
         return "stop" in text and (
@@ -100,34 +101,31 @@ def _hooks_json_looks_like_goal(text: str) -> bool:
     )
 
 
+def _walk_marketplace_hooks(current: Path, depth: int, found: list[Path]) -> None:
+    """Depth-bounded walk that records the first ``hooks/hooks.json`` per branch."""
+    if depth > _MARKETPLACE_WALK_MAX_DEPTH or len(found) >= _MARKETPLACE_WALK_MAX_HOOKS:
+        return
+    hooks = current / "hooks" / "hooks.json"
+    if hooks.is_file():
+        found.append(hooks)
+        return
+    try:
+        children = list(current.iterdir())
+    except OSError:
+        return
+    for child in children:
+        if child.is_symlink() or child.name.startswith("."):
+            continue
+        if not child.is_dir():
+            continue
+        _walk_marketplace_hooks(child, depth + 1, found)
+
+
 def _collect_marketplace_hook_files(base: Path) -> list[Path]:
     """Bounded walk for ``hooks/hooks.json`` under Cursor plugin cache/local trees."""
     found: list[Path] = []
-
-    def walk(current: Path, depth: int) -> None:
-        if (
-            depth > _MARKETPLACE_WALK_MAX_DEPTH
-            or len(found) >= _MARKETPLACE_WALK_MAX_HOOKS
-        ):
-            return
-        hooks = current / "hooks" / "hooks.json"
-        if hooks.is_file():
-            found.append(hooks)
-            return
-        try:
-            children = list(current.iterdir())
-        except OSError:
-            return
-        for child in children:
-            if not child.is_dir():
-                continue
-            name = child.name
-            if name.startswith("."):
-                continue
-            walk(child, depth + 1)
-
     if base.is_dir():
-        walk(base, 0)
+        _walk_marketplace_hooks(base, 0, found)
     return found
 
 
@@ -146,7 +144,7 @@ def _marketplace_hook_roots(env_root: str) -> list[Path]:
 def _hooks_file_has_goal_marker(hooks: Path) -> bool:
     """Return True if *hooks* (a ``hooks.json``) mentions the goal skill/plugin."""
     try:
-        text = hooks.read_text(encoding="utf-8")
+        text = read_text_capped(hooks)
     except OSError:  # pragma: no cover — rare IO race
         return False
     return _hooks_json_looks_like_goal(text)
@@ -336,6 +334,29 @@ def _baked_python_from_cmd(path: Path) -> str | None:
     return None
 
 
+def _note_stale_baked_python(cmd_path: Path, fails: list[str]) -> None:
+    """Append a hard failure when *cmd_path* bakes a missing interpreter."""
+    if not cmd_path.is_file():
+        return
+    baked = _baked_python_from_cmd(cmd_path)
+    if not baked:
+        return
+    env_py = (os.environ.get("CURSOR_GOAL_PYTHON") or "").strip()
+    if env_py and _is_absolute_interpreter_path(env_py):
+        # Marketplace/override path takes precedence — verify that instead.
+        if not native_path(env_py).is_file():
+            fails.append(
+                f"CURSOR_GOAL_PYTHON does not exist ({env_py}). "
+                "Fix the path or re-run the installer."
+            )
+        return
+    if not native_path(baked).is_file():
+        fails.append(
+            f"Baked Python in {cmd_path.name} is missing ({baked}). "
+            "Re-run install-goal.ps1 after upgrading/moving Python."
+        )
+
+
 def _stale_baked_python_failures() -> list[str]:
     """Hard-fail when classic stop/wake .cmd bake a missing interpreter."""
     if os.name != "nt":
@@ -348,33 +369,14 @@ def _stale_baked_python_failures() -> list[str]:
     for name in ("stop_hook.cmd", "wake_loop.cmd"):
         # Join with strings on *root* — avoid Path("scripts") which dispatches on
         # live os.name and raises UnsupportedOperation under nt mocks on POSIX.
-        cmd_path = root / "scripts" / name
-        if not cmd_path.is_file():
-            continue
-        baked = _baked_python_from_cmd(cmd_path)
-        if not baked:
-            continue
-        env_py = (os.environ.get("CURSOR_GOAL_PYTHON") or "").strip()
-        if env_py and _is_absolute_interpreter_path(env_py):
-            # Marketplace/override path takes precedence — verify that instead.
-            if not native_path(env_py).is_file():
-                fails.append(
-                    f"CURSOR_GOAL_PYTHON does not exist ({env_py}). "
-                    "Fix the path or re-run the installer."
-                )
-            continue
-        if not native_path(baked).is_file():
-            fails.append(
-                f"Baked Python in {cmd_path.name} is missing ({baked}). "
-                "Re-run install-goal.ps1 after upgrading/moving Python."
-            )
+        _note_stale_baked_python(root / "scripts" / name, fails)
     return fails
 
 
 def _doctor_check_python(hard_fails: list[str]) -> None:
     print(f"  Python: {sys.version.split()[0]} ({sys.executable})")
-    if sys.version_info < (3, 12):  # pragma: no cover — CI/runtime is 3.12+
-        hard_fails.append("Python 3.12+ is required")
+    if sys.version_info < (3, 11):  # pragma: no cover — CI/runtime is 3.11+
+        hard_fails.append("Python 3.11+ is required")
 
 
 def _doctor_check_data_dir(hard_fails: list[str]) -> Path | None:
@@ -398,6 +400,8 @@ def _doctor_check_data_dir(hard_fails: list[str]) -> Path | None:
                 "It must not be a symlink, must be owned by you, and must not be "
                 "group/world-writable. Run chmod 700 or set CURSOR_GOAL_DATA."
             )
+        # Do not mkdir, chmod, or icacls through a symlink/junction target.
+        return None
 
     if os.name == "nt":
         # Force re-harden so long-lived processes cannot stale-trust forever.
@@ -470,7 +474,7 @@ def _doctor_check_harness(hard_fails: list[str], warnings: list[str]) -> None:
         report = harness_cmd_report()
         print(f"  Harness: {report['run_goal']} (exists={report['exists']})")
         print(f"  Wake loop cmd: {report['wake_loop']}")
-        if not report["exists"]:
+        if report["exists"] != "true":
             hard_fails.append(
                 f"run_goal.py missing at {report['run_goal']}. "
                 "Run the classic installer, enable the Teams marketplace plugin, "
@@ -481,7 +485,75 @@ def _doctor_check_harness(hard_fails: list[str], warnings: list[str]) -> None:
         warnings.append(f"Harness path unresolved: {exc}")
 
 
-# pylint: disable-next=too-many-branches,too-many-statements
+def _doctor_record_market_sensitive(
+    hard_fails: list[str],
+    warnings: list[str],
+    market_hooks: bool | None,
+    message: str,
+) -> None:
+    """Hard-fail marketplace installs; warn when the plugin hooks are absent."""
+    if market_hooks is True:
+        hard_fails.append(message)
+        return
+    warnings.append(message)
+
+
+def _doctor_note_cursor_goal_python(
+    hard_fails: list[str],
+    warnings: list[str],
+    market_hooks: bool | None,
+) -> None:
+    """Report CURSOR_GOAL_PYTHON safety, or its absence on Windows."""
+    env_py = (os.environ.get("CURSOR_GOAL_PYTHON") or "").strip()
+    if not env_py:
+        _doctor_record_market_sensitive(
+            hard_fails,
+            warnings,
+            market_hooks,
+            (
+                "CURSOR_GOAL_PYTHON unset — marketplace stop_hook.cmd / wake_loop.cmd "
+                "resolve Python via PATH (prefer classic install-goal.ps1 bake, or set "
+                "CURSOR_GOAL_PYTHON to an absolute 3.11+ interpreter)"
+            ),
+        )
+        return
+    if _cursor_goal_python_is_unsafe(env_py):
+        hard_fails.append(
+            "CURSOR_GOAL_PYTHON contains unsafe cmd metacharacters "
+            f'(one of " & | ^ < >): {env_py!r}'
+        )
+        return
+    if not _is_absolute_interpreter_path(env_py):
+        hard_fails.append(
+            "CURSOR_GOAL_PYTHON must be an absolute path to Python 3.11+ "
+            f"(got {env_py!r})"
+        )
+        return
+    print(f"  CURSOR_GOAL_PYTHON: {env_py}")
+
+
+def _doctor_note_path_python(
+    hard_fails: list[str],
+    warnings: list[str],
+    market_hooks: bool | None,
+) -> None:
+    """Report a PATH interpreter, or the marketplace/classic fallback message."""
+    py = shutil.which("py") or shutil.which("python") or shutil.which("python3")
+    if py:
+        print(f"  PATH Python: {py}")
+        return
+    _doctor_record_market_sensitive(
+        hard_fails,
+        warnings,
+        market_hooks,
+        (
+            "No py/python/python3 on PATH — marketplace stop_hook.cmd / "
+            "wake_loop.cmd cannot resolve Python; set CURSOR_GOAL_PYTHON to an "
+            "absolute 3.11+ interpreter or use classic install-goal.ps1"
+        ),
+    )
+
+
 def _doctor_check_windows_python(
     hard_fails: list[str],
     warnings: list[str],
@@ -489,43 +561,8 @@ def _doctor_check_windows_python(
 ) -> None:
     if os.name != "nt":
         return
-    env_py = (os.environ.get("CURSOR_GOAL_PYTHON") or "").strip()
-    if env_py:
-        if _cursor_goal_python_is_unsafe(env_py):
-            hard_fails.append(
-                "CURSOR_GOAL_PYTHON contains unsafe cmd metacharacters "
-                f'(one of " & | ^ < >): {env_py!r}'
-            )
-        elif not _is_absolute_interpreter_path(env_py):
-            hard_fails.append(
-                "CURSOR_GOAL_PYTHON must be an absolute path to Python 3.12+ "
-                f"(got {env_py!r})"
-            )
-        else:
-            print(f"  CURSOR_GOAL_PYTHON: {env_py}")
-    else:
-        msg = (
-            "CURSOR_GOAL_PYTHON unset — marketplace stop_hook.cmd / wake_loop.cmd "
-            "resolve Python via PATH (prefer classic install-goal.ps1 bake, or set "
-            "CURSOR_GOAL_PYTHON to an absolute 3.12+ interpreter)"
-        )
-        if market_hooks is True:
-            hard_fails.append(msg)
-        else:
-            warnings.append(msg)
-    py = shutil.which("py") or shutil.which("python") or shutil.which("python3")
-    if not py:
-        no_py = (
-            "No py/python/python3 on PATH — marketplace stop_hook.cmd / "
-            "wake_loop.cmd cannot resolve Python; set CURSOR_GOAL_PYTHON to an "
-            "absolute 3.12+ interpreter or use classic install-goal.ps1"
-        )
-        if market_hooks is True:
-            hard_fails.append(no_py)
-        else:
-            warnings.append(no_py)
-    else:
-        print(f"  PATH Python: {py}")
+    _doctor_note_cursor_goal_python(hard_fails, warnings, market_hooks)
+    _doctor_note_path_python(hard_fails, warnings, market_hooks)
     if market_hooks is True:
         print(
             "  Tip: Teams marketplace registers dual stop hooks (one per OS); "
@@ -544,7 +581,98 @@ def _doctor_load_goal(hard_fails: list[str]) -> GoalState | None:
         return None
 
 
-# pylint: disable-next=too-many-branches,too-many-statements
+def _doctor_print_pursuing_header(state: GoalState, warnings: list[str]) -> None:
+    """Print the pursuing goal summary and record shell/workdir warnings."""
+    print(f"  Goal: pursuing " f"({redact_secrets(state.condition, max_chars=60)})")
+    advisory = " (advisory while native)" if state.native_continuation else ""
+    print(
+        f"  Budgets: turns {state.turns_used}/{state.turn_budget}, "
+        f"wake {state.wake_ticks}/{state.wake_budget}" + advisory
+    )
+    mode = _validation_mode(state)
+    print(f"  Validation mode: {mode}")
+    if mode == "shell":
+        warnings.append(
+            "Shell-mode validation active (trusted-user). "
+            "Prefer argv-safe --test; shell requires --allow-shell "
+            "(or unset CURSOR_GOAL_DENY_SHELL)."
+        )
+    if not state.workdir:
+        return
+    print(f"  Workdir: {state.workdir}")
+    try:
+        assert_workdir_usable(state.workdir)
+    except ValueError as exc:
+        warnings.append(str(exc))
+
+
+def _doctor_wake_blocking_failure(
+    hard_fails: list[str],
+    wake_info: dict[str, Any],
+    reason: str,
+    hint: str,
+    pattern: str,
+) -> None:
+    """Append the not-armed or pid-dead blocking failure, if either applies."""
+    if not wake_info.get("armed") or reason == "not_armed":
+        hard_fails.append(
+            "Wake not armed while pursuing — BLOCKING: start background Shell: "
+            f"`{hint}` with notify_on_output matching {pattern}, then confirm "
+            "wake status continuation_ready=true before other work"
+        )
+        return
+    pid_dead = (
+        not wake_info.get("pid_alive")
+        or reason == "pid_dead"
+        or reason == "pid_unverified"
+    )
+    if not pid_dead:
+        return
+    hard_fails.append(
+        "Wake armed but loop not alive/verified — BLOCKING: start: "
+        f"`{hint}` with notify_on_output matching {pattern}, then confirm "
+        "continuation_ready=true / pid_alive=true "
+        f"(reason={reason or 'pid_dead'})"
+    )
+
+
+def _doctor_report_wake_continuation(
+    hard_fails: list[str],
+    warnings: list[str],
+    wake_info: dict[str, Any],
+) -> None:
+    """Print wake readiness and record blocking or stale-heartbeat findings."""
+    ready = bool(wake_info.get("continuation_ready"))
+    reason = str(wake_info.get("continuation_reason") or "")
+    print(f"  Continuation ready: {str(ready).lower()} ({reason})")
+    hint = str(wake_info.get("command") or _wake_loop_shell_hint())
+    pattern = str(wake_info.get("notify_pattern") or NOTIFY_PATTERN)
+    _doctor_wake_blocking_failure(hard_fails, wake_info, reason, hint, pattern)
+    if wake_info.get("heartbeat_stale"):
+        warnings.append(
+            "Wake heartbeat_stale — PID alive but last_emit_at older than "
+            "2× interval; restart wake loop if continuation stalls"
+        )
+
+
+def _doctor_report_pursuing_continuation(
+    hard_fails: list[str],
+    warnings: list[str],
+    state: GoalState,
+    wake_info: dict[str, Any],
+) -> None:
+    """Print native, wake, or disabled continuation for a pursuing goal."""
+    if state.native_continuation:
+        print("  Continuation: native CreateGoal/UpdateGoal (wake skipped)")
+        print("  Continuation ready: true (native)")
+        return
+    if wake_enabled():
+        _doctor_report_wake_continuation(hard_fails, warnings, wake_info)
+        return
+    print("  Continuation ready: true (disabled)")
+    print("  Wake: disabled (CURSOR_GOAL_WAKE=0) — liveness gate skipped")
+
+
 def _doctor_check_pursuing(
     hard_fails: list[str],
     warnings: list[str],
@@ -552,64 +680,13 @@ def _doctor_check_pursuing(
     wake_info: dict[str, Any],
 ) -> None:
     if state is not None and state.active and state.status == "pursuing":
-        print(f"  Goal: pursuing " f"({redact_secrets(state.condition, max_chars=60)})")
-        print(
-            f"  Budgets: turns {state.turns_used}/{state.turn_budget}, "
-            f"wake {state.wake_ticks}/{state.wake_budget}"
-            + (" (advisory while native)" if state.native_continuation else "")
-        )
-        mode = _validation_mode(state)
-        print(f"  Validation mode: {mode}")
-        if mode == "shell":
-            warnings.append(
-                "Shell-mode validation active (trusted-user). "
-                "Prefer argv-safe --test; shell requires --allow-shell "
-                "(or unset CURSOR_GOAL_DENY_SHELL)."
-            )
-        if state.workdir:
-            print(f"  Workdir: {state.workdir}")
-            try:
-                assert_workdir_usable(state.workdir)
-            except ValueError as exc:
-                warnings.append(str(exc))
-        if state.native_continuation:
-            print("  Continuation: native CreateGoal/UpdateGoal (wake skipped)")
-            print("  Continuation ready: true (native)")
-        elif wake_enabled():
-            ready = bool(wake_info.get("continuation_ready"))
-            reason = str(wake_info.get("continuation_reason") or "")
-            print(f"  Continuation ready: {str(ready).lower()} ({reason})")
-            hint = str(wake_info.get("command") or _wake_loop_shell_hint())
-            pattern = str(wake_info.get("notify_pattern") or NOTIFY_PATTERN)
-            if not wake_info.get("armed") or reason == "not_armed":
-                hard_fails.append(
-                    "Wake not armed while pursuing — BLOCKING: start background Shell: "
-                    f"`{hint}` with notify_on_output matching {pattern}, then confirm "
-                    "wake status continuation_ready=true before other work"
-                )
-            elif (
-                not wake_info.get("pid_alive")
-                or reason == "pid_dead"
-                or reason == "pid_unverified"
-            ):
-                hard_fails.append(
-                    "Wake armed but loop not alive/verified — BLOCKING: start: "
-                    f"`{hint}` with notify_on_output matching {pattern}, then confirm "
-                    "continuation_ready=true / pid_alive=true "
-                    f"(reason={reason or 'pid_dead'})"
-                )
-            if wake_info.get("heartbeat_stale"):
-                warnings.append(
-                    "Wake heartbeat_stale — PID alive but last_emit_at older than "
-                    "2× interval; restart wake loop if continuation stalls"
-                )
-        else:
-            print("  Continuation ready: true (disabled)")
-            print("  Wake: disabled (CURSOR_GOAL_WAKE=0) — liveness gate skipped")
-    elif state is None:
+        _doctor_print_pursuing_header(state, warnings)
+        _doctor_report_pursuing_continuation(hard_fails, warnings, state, wake_info)
+        return
+    if state is None:
         print("  Goal: none")
-    else:
-        print(f"  Goal: {state.status}")
+        return
+    print(f"  Goal: {state.status}")
 
 
 def _doctor_print_wake_summary(wake_info: dict[str, Any]) -> None:
@@ -630,7 +707,7 @@ def _doctor_check_stop_artifacts(warnings: list[str], ddir: Path | None) -> None
     if last_stop is not None and last_stop.is_file():
         print(f"  Last stop response: {last_stop}")
         print(
-            "  Tip: If Hooks UI shows {{}} but this file has followup_message, "
+            "  Tip: If Hooks UI shows {} but this file has followup_message, "
             "Cursor dropped stdout (known race) — rely on wake."
         )
     else:
@@ -685,7 +762,8 @@ def cmd_doctor(_argv: list[str]) -> int:
     _doctor_check_python(hard_fails)
     ddir = _doctor_check_data_dir(hard_fails)
     _doctor_check_eval_model(hard_fails)
-    _doctor_check_orphan_wake(hard_fails)
+    if ddir is not None:
+        _doctor_check_orphan_wake(hard_fails)
     market_hooks = _doctor_check_hooks(hard_fails, warnings)
     _doctor_check_harness(hard_fails, warnings)
     _doctor_check_windows_python(hard_fails, warnings, market_hooks)
@@ -694,8 +772,12 @@ def cmd_doctor(_argv: list[str]) -> int:
     hard_fails.extend(_legacy_user_skill_failures())
     warnings.extend(_skill_layout_warnings())
 
-    state = _doctor_load_goal(hard_fails)
-    wake_info = wake_status_info()
+    if ddir is None:
+        state = None
+        wake_info: dict[str, Any] = {}
+    else:
+        state = _doctor_load_goal(hard_fails)
+        wake_info = wake_status_info()
     _doctor_check_pursuing(hard_fails, warnings, state, wake_info)
     _doctor_print_wake_summary(wake_info)
     _doctor_check_stop_artifacts(warnings, ddir)

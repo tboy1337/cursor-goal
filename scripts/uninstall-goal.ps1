@@ -43,7 +43,8 @@ function New-GoalUninstallHelperPath {
     )
     $tmpDir = Join-Path $HomeDir ".cursor-goal\tmp"
     if ($PSCmdlet.ShouldProcess($tmpDir, "Create uninstall helper directory")) {
-        New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+        # New-Item -LiteralPath does not exist on Windows PowerShell 5.1.
+        [void][System.IO.Directory]::CreateDirectory($tmpDir)
     }
     return (Join-Path $tmpDir ($Prefix + [guid]::NewGuid().ToString('N') + ".py"))
 }
@@ -56,6 +57,55 @@ function Write-UninstallUtf8NoBom {
     )
     $utf8 = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($Path, $Content, $utf8)
+}
+
+function Find-GoalUninstallPython {
+    <#
+    .SYNOPSIS
+    Return py -3, python, or python3 when that interpreter is Python 3.11+.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param()
+    $candidates = @(
+        @{ File = "py"; Args = @("-3") },
+        @{ File = "python"; Args = @() },
+        @{ File = "python3"; Args = @() }
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        foreach ($candidate in $candidates) {
+            if (-not (Get-Command $candidate.File -ErrorAction SilentlyContinue)) { continue }
+            $probe = @($candidate.Args) + @(
+                "-c",
+                "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
+            )
+            & $candidate.File @probe 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                return @{ File = [string]$candidate.File; Args = @($candidate.Args) }
+            }
+        }
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return $null
+}
+
+function Remove-GoalUninstallTemp {
+    <#
+    .SYNOPSIS
+    Remove helper scripts staged under ~/.cursor-goal/tmp.
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param([Parameter(Mandatory = $true)][string]$HomeDir)
+    $tmpRoot = Join-Path $HomeDir ".cursor-goal\tmp"
+    if (-not (Test-Path -LiteralPath $tmpRoot)) { return }
+    if ($PSCmdlet.ShouldProcess($tmpRoot, "Remove uninstall helper directory")) {
+        Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "[uninstall-goal] Removed $tmpRoot"
+    }
 }
 
 function Select-GoalStopHooksRemaining {
@@ -97,31 +147,24 @@ function Invoke-GoalUninstall {
     $hooksFile = Join-Path $HomeDir ".cursor\hooks.json"
 
     $pkgRoot = $null
-    if (Test-Path (Join-Path $installDir "cursor_goal")) {
+    if (Test-Path -LiteralPath (Join-Path $installDir "cursor_goal")) {
         $pkgRoot = $installDir
     }
-    elseif (Test-Path (Join-Path $legacyInstallDir "cursor_goal")) {
+    elseif (Test-Path -LiteralPath (Join-Path $legacyInstallDir "cursor_goal")) {
         $pkgRoot = $legacyInstallDir
     }
 
-    if (Test-Path $hooksFile) {
+    if (Test-Path -LiteralPath $hooksFile) {
         $pkgDir = $null
         if ($pkgRoot) {
             $pkgDir = Join-Path $pkgRoot "cursor_goal"
         }
         $cleaned = $false
-        if ($pkgDir -and (Test-Path $pkgDir)) {
-            $py = $null
-            $pyArgs = @()
-            if (Get-Command py -ErrorAction SilentlyContinue) {
-                $py = "py"
-                $pyArgs = @("-3")
-            }
-            elseif (Get-Command python -ErrorAction SilentlyContinue) {
-                $py = "python"
-                $pyArgs = @()
-            }
-            if ($py) {
+        if ($pkgDir -and (Test-Path -LiteralPath $pkgDir)) {
+            $foundPy = Find-GoalUninstallPython
+            if ($foundPy) {
+                $py = $foundPy.File
+                $pyArgs = @($foundPy.Args)
                 $tmpPy = New-GoalUninstallHelperPath -HomeDir $HomeDir -Prefix "cg-unhooks-"
                 $script = @'
 import sys
@@ -148,23 +191,16 @@ print("hooks cleaned")
                     if ($LASTEXITCODE -eq 0) { $cleaned = $true }
                 }
                 finally {
-                    Remove-Item -Force $tmpPy -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
                 }
             }
         }
         if (-not $cleaned) {
             # Package unavailable — still prefer Python JSON rewrite over ConvertTo-Json.
-            $py = $null
-            $pyArgs = @()
-            if (Get-Command py -ErrorAction SilentlyContinue) {
-                $py = "py"
-                $pyArgs = @("-3")
-            }
-            elseif (Get-Command python -ErrorAction SilentlyContinue) {
-                $py = "python"
-                $pyArgs = @()
-            }
-            if ($py) {
+            $foundPy = Find-GoalUninstallPython
+            if ($foundPy) {
+                $py = $foundPy.File
+                $pyArgs = @($foundPy.Args)
                 $tmpPy = New-GoalUninstallHelperPath -HomeDir $HomeDir -Prefix "cg-unhooks2-"
                 $script = @'
 import json
@@ -174,7 +210,7 @@ import sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
-data = json.loads(path.read_text(encoding="utf-8"))
+data = json.loads(path.read_text(encoding="utf-8-sig"))
 hooks = data.get("hooks") or {}
 
 def is_goal_hook(item, marker):
@@ -211,7 +247,7 @@ print("hooks cleaned")
                     if ($LASTEXITCODE -eq 0) { $cleaned = $true }
                 }
                 finally {
-                    Remove-Item -Force $tmpPy -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
                 }
             }
         }
@@ -220,6 +256,7 @@ print("hooks cleaned")
             Write-Host "  $hooksFile"
             Write-Host "  Leaving skill tree in place so hooks do not point at deleted files."
             Write-Host "  Remove cursor-goal stop hook entries manually, then re-run uninstall."
+            Remove-GoalUninstallTemp -HomeDir $HomeDir
             return 1
         }
         else {
@@ -233,23 +270,16 @@ print("hooks cleaned")
             (Join-Path $installDir "scripts\run_goal.py"),
             (Join-Path $legacyInstallDir "scripts\run_goal.py")
         )) {
-        if (Test-Path $candidate) {
+        if (Test-Path -LiteralPath $candidate) {
             $runGoal = $candidate
             break
         }
     }
     if ($runGoal) {
-        $py = $null
-        $pyArgs = @()
-        if (Get-Command py -ErrorAction SilentlyContinue) {
-            $py = "py"
-            $pyArgs = @("-3")
-        }
-        elseif (Get-Command python -ErrorAction SilentlyContinue) {
-            $py = "python"
-            $pyArgs = @()
-        }
-        if ($py) {
+        $foundPy = Find-GoalUninstallPython
+        if ($foundPy) {
+            $py = $foundPy.File
+            $pyArgs = @($foundPy.Args)
             try {
                 $prevEap = $ErrorActionPreference
                 $ErrorActionPreference = 'Continue'
@@ -273,10 +303,10 @@ print("hooks cleaned")
     }
 
     Write-Host "[uninstall-goal] Removing skill at $installDir"
-    if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
-    if (Test-Path $legacyInstallDir) {
+    if (Test-Path -LiteralPath $installDir) { Remove-Item -LiteralPath $installDir -Recurse -Force }
+    if (Test-Path -LiteralPath $legacyInstallDir) {
         Write-Host "[uninstall-goal] Removing legacy skill at $legacyInstallDir"
-        Remove-Item -Recurse -Force $legacyInstallDir
+        Remove-Item -LiteralPath $legacyInstallDir -Recurse -Force
     }
 
     # Clean installer backup debris (in-root bak folders + ~/.cursor-goal/backups).
@@ -346,10 +376,11 @@ print("hooks cleaned")
         }
     }
 
+    Remove-GoalUninstallTemp -HomeDir $HomeDir
     if ($PurgeData) {
         $goalRoot = Join-Path $HomeDir ".cursor-goal"
-        if (Test-Path $goalRoot) {
-            Remove-Item -Recurse -Force $goalRoot
+        if (Test-Path -LiteralPath $goalRoot) {
+            Remove-Item -LiteralPath $goalRoot -Recurse -Force
             Write-Host "[uninstall-goal] Purged $goalRoot"
         }
     }

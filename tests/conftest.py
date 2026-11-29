@@ -6,6 +6,7 @@ import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -77,8 +78,11 @@ def run_cli_stdin(stdin_text: str, *args: str) -> tuple[int, str, str]:
     return code, out.getvalue(), err.getvalue()
 
 
-def load_goal_json(data_dir: Path) -> dict:
-    return json.loads((data_dir / "goal.json").read_text(encoding="utf-8"))
+def load_goal_json(data_dir: Path) -> dict[str, Any]:
+    loaded = json.loads((data_dir / "goal.json").read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise TypeError(f"goal.json must be an object, got {type(loaded).__name__}")
+    return loaded
 
 
 def write_explored_tree(root: Path) -> list[Path]:

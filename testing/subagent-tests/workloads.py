@@ -29,16 +29,31 @@ Use the Python harness (not legacy bash scripts):
 
 IMPORTANT: You are testing the /cursor-goal skill. Follow its protocol exactly:
 1. Parse the goal with: {RUN_GOAL} parse "<input>"
-2. Create the goal with: {RUN_GOAL} manage create ...
+2. Create the goal with: {RUN_GOAL} manage create ... --no-native
+   (this runner is a nested subagent; do not pass --native).
+   Confirm manage status. `Audit scope:` is authoritative
+   (`Audit scope: narrow` or `Audit scope: broad (confirm-pass required)`).
+   `Native continuation: true` should be absent on this path.
 3. Do the work
 4. If validation configured: {RUN_GOAL} eval validate
-5. Generate evaluator prompt with: {RUN_GOAL} eval prompt
-6. Resolve Task params with: {RUN_GOAL} eval spawn-config
-7. Spawn a readonly evaluator Task using spawn-config JSON
+5. Remaining-work audit before any evaluator:
+   {RUN_GOAL} eval audit-spawn-config
+   {RUN_GOAL} eval audit-prompt
+   Spawn a readonly goal-auditor Task from that JSON (never generalPurpose).
+   Parse with: {RUN_GOAL} eval parse-audit --stdin
+   Those audit-* commands wake-check like eval validate (warning by default).
+   You are already a subagent, so the auditor is at Cursor's depth-2 cap:
+   it reads the tree itself and says so in EXPLORED: instead of spawning explore.
+   Broad scope also needs eval audit-prompt --confirm and eval parse-audit --confirm.
+6. On CLEAR, generate the evaluator prompt with: {RUN_GOAL} eval prompt
+7. Resolve Task params with: {RUN_GOAL} eval spawn-config
+8. Spawn a readonly evaluator Task using spawn-config JSON
    (subagent_type must be "goal-evaluator", never "generalPurpose")
-8. Parse the evaluator result with: {RUN_GOAL} eval parse-result
-9. If YES: {RUN_GOAL} manage done
-10. If NO: continue working, then re-evaluate
+9. Parse the evaluator result with: {RUN_GOAL} eval parse-result --stdin
+10. If YES: {RUN_GOAL} manage done (requires CLEAR + YES). Expect `[goal] Goal achieved`.
+11. If NO: continue working, then audit and re-evaluate
+12. manage blocked "<reason>": exit 0 means status blocked;
+    exit 1 with `Block recorded (N/3)` means still pursuing (not a usage error)
 
 Return a summary of what you did and all shell commands you executed."""
 
@@ -141,7 +156,7 @@ Work in this directory: {SCRIPTS_DIR}""",
 The user says:
 /cursor-goal all calculator tests pass --test "python -m pytest {SCRIPTS_DIR}/test_calculator.py -q"
 
-The calculator tests should already pass. Create the goal, run the test, then evaluate.
+The calculator tests should already pass. Create the goal, run the test, audit (`goal-auditor` / `eval parse-audit`) until CLEAR, then evaluate.
 When spawning the evaluator subagent, you MUST:
 - Run {RUN_GOAL} eval spawn-config and use those Task params
 - subagent_type must be goal-evaluator

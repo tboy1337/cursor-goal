@@ -8,10 +8,14 @@ import logging
 import os
 import subprocess
 import sys
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
+from cursor_goal.fs_lock import GoalLockTimeoutError, lock_acquire
 from cursor_goal.logging_config import get_logger
 from cursor_goal.state import (
     NOGIT_TREE_FINGERPRINT,
@@ -37,6 +41,32 @@ from cursor_goal.state import (
     update_goal_condition,
     update_goal_fields,
 )
+
+
+class _ListHandler(logging.Handler):
+    """Collect log records emitted while a swallowed error is exercised."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@contextmanager
+def _captured_logs(logger_name: str) -> Iterator[list[logging.LogRecord]]:
+    """Yield records from *logger_name*, including debug, then restore it."""
+    logger = logging.getLogger(logger_name)
+    previous = logger.level
+    logger.setLevel(logging.DEBUG)
+    handler = _ListHandler()
+    logger.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous)
 
 
 def test_data_dir_default_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -117,8 +147,8 @@ def test_fs_lock_unix_release(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[object] = []
 
     fake_fcntl = type(sys)("fcntl")
-    fake_fcntl.flock = lambda *a, **k: calls.append(a)  # type: ignore[attr-defined]
-    fake_fcntl.LOCK_UN = 8  # type: ignore[attr-defined]
+    fake_fcntl.flock = lambda *a, **k: calls.append(a)
+    fake_fcntl.LOCK_UN = 8
     monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
     monkeypatch.setattr(sys, "platform", "linux")
     fs_lock_mod.lock_release(Handle())  # type: ignore[arg-type]
@@ -452,7 +482,7 @@ def test_chmod_private_best_effort(
 ) -> None:
     import cursor_goal.state as state_mod
 
-    calls: list[tuple] = []
+    calls: list[tuple[object, ...]] = []
 
     def fake_chmod(path: object, mode: int) -> None:
         calls.append((path, mode))
@@ -490,7 +520,9 @@ def test_warn_if_world_writable(
 
     monkeypatch.setattr(path_trust_mod.os, "name", "posix")
     monkeypatch.setattr(Path, "stat", lambda self: FakeStat())
-    path_trust_mod._warn_if_world_writable(goal_home)
+    with _captured_logs("cursor_goal.path_trust") as records:
+        path_trust_mod._warn_if_world_writable(goal_home)
+    assert any("group/world-writable" in record.getMessage() for record in records)
 
 
 def test_warn_if_world_writable_noop_on_windows(
@@ -499,7 +531,9 @@ def test_warn_if_world_writable_noop_on_windows(
     import cursor_goal.path_trust as path_trust_mod
 
     monkeypatch.setattr(path_trust_mod.os, "name", "nt")
-    path_trust_mod._warn_if_world_writable(goal_home)
+    with _captured_logs("cursor_goal.path_trust") as records:
+        path_trust_mod._warn_if_world_writable(goal_home)
+    assert records == []
 
 
 def test_warn_if_world_writable_stat_oserror(
@@ -512,7 +546,10 @@ def test_warn_if_world_writable_stat_oserror(
 
     monkeypatch.setattr(path_trust_mod.os, "name", "posix")
     monkeypatch.setattr(Path, "stat", boom_stat)
-    path_trust_mod._warn_if_world_writable(goal_home)
+    with _captured_logs("cursor_goal.path_trust") as records:
+        path_trust_mod._warn_if_world_writable(goal_home)
+    assert any("Could not stat" in record.getMessage() for record in records)
+    assert not any(record.levelno >= logging.WARNING for record in records)
 
 
 def test_lock_acquire_windows(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -549,9 +586,9 @@ def test_lock_acquire_windows(monkeypatch: pytest.MonkeyPatch) -> None:
         calls.append((fd, mode, nbytes))
 
     fake_msvcrt = type(sys)("msvcrt")
-    fake_msvcrt.locking = fake_locking  # type: ignore[attr-defined]
-    fake_msvcrt.LK_LOCK = 1  # type: ignore[attr-defined]
-    fake_msvcrt.LK_NBLCK = 2  # type: ignore[attr-defined]
+    fake_msvcrt.locking = fake_locking
+    fake_msvcrt.LK_LOCK = 1
+    fake_msvcrt.LK_NBLCK = 2
     monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
     monkeypatch.setattr(sys, "platform", "win32")
     state_mod._lock_acquire(Handle())
@@ -578,15 +615,43 @@ def test_lock_release_oserror(goal_home: Path, monkeypatch: pytest.MonkeyPatch) 
         def seek(self, _n: int) -> None:
             return None
 
+    calls: list[object] = []
+
     def boom_locking(*_a: object, **_k: object) -> None:
+        calls.append(True)
         raise OSError("unlock failed")
 
     fake_msvcrt = type(sys)("msvcrt")
-    fake_msvcrt.locking = boom_locking  # type: ignore[attr-defined]
-    fake_msvcrt.LK_UNLCK = 2  # type: ignore[attr-defined]
+    fake_msvcrt.locking = boom_locking
+    fake_msvcrt.LK_UNLCK = 2
     monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
     monkeypatch.setattr(sys, "platform", "win32")
-    state_mod._lock_release(Boom())
+    with _captured_logs("cursor_goal.fs_lock") as records:
+        state_mod._lock_release(Boom())
+    assert calls == [True]
+    assert any("Windows unlock failed" in record.getMessage() for record in records)
+
+
+def _hold_goal_lock_until_release(
+    data_env: str, ready_path: str, release_path: str
+) -> None:
+    """Hold goal.lock until *release_path* appears. Spawn-safe worker."""
+    from pathlib import Path
+
+    from cursor_goal.state import goal_lock
+
+    os.environ["CURSOR_GOAL_DATA"] = data_env
+    os.environ["CURSOR_GOAL_SKIP_ACL"] = "1"
+    os.environ["CURSOR_GOAL_WAKE"] = "0"
+    ready = Path(ready_path)
+    release = Path(release_path)
+    with goal_lock():
+        ready.write_text("ready", encoding="utf-8")
+        deadline = time.monotonic() + 8.0
+        while not release.is_file():
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.05)
 
 
 def _lock_stress_worker(data_env: str, counter_path: str, iterations: int) -> None:
@@ -630,6 +695,41 @@ def test_goal_lock_concurrent_multiprocess(goal_home: Path) -> None:
         proc.join(timeout=60)
         assert proc.exitcode == 0
     assert counter_path.read_text(encoding="utf-8") == str(workers * iterations)
+
+
+@pytest.mark.timeout(9)
+def test_cross_process_goal_lock_times_out(goal_home: Path, tmp_path: Path) -> None:
+    """A second process must fail fast when goal.lock is already held."""
+    import multiprocessing
+
+    ready = tmp_path / "lock-ready"
+    release = tmp_path / "lock-release"
+    ctx = multiprocessing.get_context("spawn")
+    proc = ctx.Process(
+        target=_hold_goal_lock_until_release,
+        args=(str(goal_home), str(ready), str(release)),
+    )
+    proc.start()
+    handle = None
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready.is_file()
+        handle = open(goal_home / "goal.lock", "a+b")  # noqa: SIM115 — closed below
+        started = time.monotonic()
+        with pytest.raises(GoalLockTimeoutError, match="goal.lock"):
+            lock_acquire(handle, 0.35)
+        assert time.monotonic() - started < 5
+    finally:
+        if handle is not None:
+            handle.close()
+        release.write_text("go", encoding="utf-8")
+        proc.join(timeout=5)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=2)
+    assert proc.exitcode == 0
 
 
 def test_active_string_false_is_corrupt(goal_home: Path) -> None:
@@ -1234,15 +1334,20 @@ def test_absolute_without_resolve_relative(
 def test_chmod_dir_private_oserror(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from cursor_goal import state as state_mod
+    from cursor_goal import path_trust as path_trust_mod
 
-    monkeypatch.setattr(state_mod.os, "name", "posix")
+    calls: list[tuple[object, int]] = []
 
-    def boom(_p: object, _m: int) -> None:
+    def boom(path: object, mode: int) -> None:
+        calls.append((path, mode))
         raise OSError("denied")
 
-    monkeypatch.setattr(state_mod.os, "chmod", boom)
-    state_mod._chmod_dir_private(tmp_path)
+    monkeypatch.setattr(path_trust_mod.os, "name", "posix")
+    monkeypatch.setattr(path_trust_mod.os, "chmod", boom)
+    with _captured_logs("cursor_goal.path_trust") as records:
+        path_trust_mod._chmod_dir_private(tmp_path)
+    assert calls == [(tmp_path, 0o700)]
+    assert any("Could not chmod" in record.getMessage() for record in records)
 
 
 def test_get_logger_existing_stream_and_child_handlers(

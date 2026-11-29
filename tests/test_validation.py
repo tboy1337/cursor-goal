@@ -3,20 +3,29 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from cursor_goal import validation as validation_mod
 from cursor_goal.validation import (
     DEFAULT_TIMEOUT_SEC,
     MAX_TIMEOUT_SEC,
     MIN_TIMEOUT_SEC,
+    _env_allow_exact,
+    _env_allow_prefix,
+    _kill_validation_tree,
+    _pinned_windows_comspec,
+    _refuse_bat_shim,
     _stream_to_text,
+    _subprocess_run,
+    _validation_spawn_kwargs,
     redact_command,
     redact_secrets,
     resolve_validation_timeout_sec,
@@ -63,7 +72,7 @@ def test_run_validation_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
             stderr=b"partial-err",
         )
 
-    monkeypatch.setattr(subprocess, "run", boom)
+    monkeypatch.setattr("cursor_goal.validation._subprocess_run", boom)
     result = run_validation("sleep 99", timeout_sec=0.01)
     assert result.exit_code == 124
     assert result.timed_out is True
@@ -101,7 +110,7 @@ def test_run_validation_uses_argv_when_safe(
 
         return Result()
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("cursor_goal.validation._subprocess_run", fake_run)
     result = run_validation("pytest -q")
     assert result.exit_code == 0
     assert seen["shell"] is False
@@ -124,7 +133,7 @@ def test_run_validation_uses_shell_for_metacharacters(
 
         return Result()
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("cursor_goal.validation._subprocess_run", fake_run)
     result = run_validation("npm test && npm run lint", shell_ok=True)
     assert result.exit_code == 0
     assert seen["shell"] is True
@@ -211,6 +220,11 @@ def test_redact_secrets_slack_npm_gitlab_tokens() -> None:
     out3 = redact_secrets(f"header value {gitlab}")
     assert gitlab not in out3
     assert "<redacted-gitlab-token>" in out3
+
+    cookie = "Cookie: theme=dark; sid=opaque-session"
+    out4 = redact_secrets(cookie)
+    assert "opaque-session" not in out4
+    assert out4.startswith("Cookie: <redacted>")
 
 
 def test_redact_secrets_pem_private_key_block() -> None:
@@ -354,7 +368,7 @@ def test_run_validation_uses_scrubbed_env(monkeypatch: pytest.MonkeyPatch) -> No
         return Result()
 
     monkeypatch.setenv("LEAK_TOKEN", "should-not-pass")
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("cursor_goal.validation._subprocess_run", fake_run)
     result = run_validation("echo hi")
     assert result.exit_code == 0
     assert "LEAK_TOKEN" not in seen
@@ -364,7 +378,7 @@ def test_run_validation_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*_a: object, **_k: object) -> None:
         raise FileNotFoundError("nope")
 
-    monkeypatch.setattr(subprocess, "run", boom)
+    monkeypatch.setattr("cursor_goal.validation._subprocess_run", boom)
     result = run_validation("missing-binary-xyz")
     assert result.exit_code == 127
     assert "could not run" in result.output
@@ -513,3 +527,191 @@ def test_is_broad_condition_production_audit_vs_tests() -> None:
 def test_redact_secrets_never_raises(text: str) -> None:
     out = redact_secrets(text)
     assert isinstance(out, str)
+
+
+class _FakeProc:
+    def __init__(self, pid: int = 11) -> None:
+        self.pid = pid
+        self.killed = False
+        self.returncode: int | None = 0
+        self._calls = 0
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        del timeout
+        self._calls += 1
+        return "ok", ""
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def test_validation_env_helpers_cover_posix_allowlist() -> None:
+    assert _env_allow_exact("PATH", windows=False) is True
+    assert _env_allow_exact("NOT_A_REAL_KEY", windows=False) is False
+    assert _env_allow_prefix("CURSOR_GOAL_DATA", windows=False) is True
+    assert _env_allow_prefix("UNRELATED", windows=False) is False
+
+
+def test_pinned_comspec_uses_posix_candidate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cmd = tmp_path / "System32" / "cmd.exe"
+    cmd.parent.mkdir()
+    cmd.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(validation_mod, "PosixPath", Path)
+    found = _pinned_windows_comspec({"SystemRoot": str(tmp_path)})
+    assert found == str(cmd)
+
+    def boom_is_file(_self: Path) -> bool:
+        raise OSError("stat")
+
+    monkeypatch.setattr(Path, "is_file", boom_is_file)
+    assert (
+        _pinned_windows_comspec({"SystemRoot": str(tmp_path), "COMSPEC": "cmd"})
+        == "cmd"
+    )
+    assert _pinned_windows_comspec({}) is None
+
+
+def test_pin_comspec_skipped_off_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "name", "posix")
+    out: dict[str, str] = {}
+    validation_mod._pin_windows_comspec(out, {"SystemRoot": "C:\\Windows"})
+    assert out == {}
+
+
+def test_non_finite_validation_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CURSOR_GOAL_VALIDATE_TIMEOUT_SEC", "nan")
+    assert resolve_validation_timeout_sec() == float(DEFAULT_TIMEOUT_SEC)
+    monkeypatch.setenv("CURSOR_GOAL_VALIDATE_TIMEOUT_SEC", "inf")
+    assert resolve_validation_timeout_sec() == float(DEFAULT_TIMEOUT_SEC)
+
+
+def test_spawn_kwargs_posix_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "name", "posix")
+    assert _validation_spawn_kwargs() == {"start_new_session": True}
+
+
+def test_refuse_direct_cmd_shim() -> None:
+    plan = validation_mod._ValidationPlan(
+        mode="argv", run_args=["C:\\tools\\helper.cmd"], use_shell=False
+    )
+    refused = _refuse_bat_shim(plan)
+    assert refused is not None
+    assert refused.exit_code == 1
+    assert (
+        _refuse_bat_shim(
+            validation_mod._ValidationPlan(
+                mode="shell", run_args=["helper.cmd"], use_shell=True
+            )
+        )
+        is None
+    )
+
+
+def test_try_split_posix_quote_strip(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "name", "posix")
+    assert try_split_argv("'npm test'") == ["npm test"]
+
+
+def _as_proc(proc: _FakeProc) -> subprocess.Popen[str]:
+    return cast(subprocess.Popen[str], proc)
+
+
+def test_kill_tree_ignores_missing_pid() -> None:
+    _kill_validation_tree(_as_proc(_FakeProc(pid=0)))
+
+
+def test_kill_tree_windows_taskkill(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(
+        validation_mod, "windows_system_root_file", lambda *_a: Path("taskkill.exe")
+    )
+    monkeypatch.setattr(
+        validation_mod.subprocess,
+        "run",
+        lambda argv, **_k: subprocess.CompletedProcess(argv, 0),
+    )
+    proc = _FakeProc()
+    _kill_validation_tree(_as_proc(proc))
+    assert proc.killed is False
+
+    monkeypatch.setattr(
+        validation_mod.subprocess,
+        "run",
+        lambda argv, **_k: subprocess.CompletedProcess(argv, 1),
+    )
+    proc = _FakeProc()
+    _kill_validation_tree(_as_proc(proc))
+    assert proc.killed is True
+
+
+def test_kill_tree_killpg_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed: list[object] = []
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(
+        os, "killpg", lambda pid, sig: killed.append((pid, sig)), raising=False
+    )
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+    proc = _FakeProc()
+    _kill_validation_tree(_as_proc(proc))
+    assert killed == [(11, 9)]
+    assert proc.killed is False
+
+    def boom(_pid: int, _sig: int) -> None:
+        raise OSError("killpg")
+
+    monkeypatch.setattr(os, "killpg", boom, raising=False)
+    proc = _FakeProc()
+    _kill_validation_tree(_as_proc(proc))
+    assert proc.killed is True
+
+
+def test_kill_tree_proc_kill_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.delattr(os, "killpg", raising=False)
+    proc = _FakeProc()
+
+    def boom() -> None:
+        raise OSError("kill")
+
+    proc.kill = boom  # type: ignore[method-assign]
+    _kill_validation_tree(_as_proc(proc))
+
+
+def test_subprocess_run_success_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        validation_mod.subprocess, "Popen", lambda *_a, **_k: _FakeProc()
+    )
+    done = _subprocess_run(["echo"], timeout=1, capture_output=True)
+    assert done.returncode == 0
+    assert done.stdout == "ok"
+
+    class TimingOut(_FakeProc):
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            del timeout
+            self._calls += 1
+            if self._calls == 1:
+                raise subprocess.TimeoutExpired(["echo"], 1, output="out", stderr="err")
+            return "out", "err"
+
+    monkeypatch.setattr(
+        validation_mod.subprocess, "Popen", lambda *_a, **_k: TimingOut()
+    )
+    monkeypatch.setattr(validation_mod, "_kill_validation_tree", lambda _proc: None)
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        _subprocess_run(["echo"], timeout=1, capture_output=False)
+    assert caught.value.output == "out"
+
+    class StillHung(_FakeProc):
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            del timeout
+            raise subprocess.TimeoutExpired(["echo"], 1, output=b"bin", stderr=None)
+
+    monkeypatch.setattr(
+        validation_mod.subprocess, "Popen", lambda *_a, **_k: StillHung()
+    )
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        _subprocess_run("echo", timeout=None)
+    assert caught.value.output == ""

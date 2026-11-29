@@ -16,7 +16,7 @@ Add Google-style docstrings to APIClient and all module-level functions.
 2. Agent reads api_client.py and identifies public classes/functions without docstrings
 3. Agent adds docstrings to APIClient, build_url, and parse_response
 4. Agent includes parameter descriptions and return types
-5. Subagent evaluates documentation completeness
+5. Agent reads `Audit scope:`, then `goal-auditor` and `goal-evaluator` check the docs
 6. Agent marks goal as achieved
 
 ## Features Tested
@@ -31,8 +31,8 @@ Add Google-style docstrings to APIClient and all module-level functions.
 - `run_goal.py manage create` with natural language condition
 - Docstrings added to APIClient class and all public methods
 - Docstrings added to build_url and parse_response
-- Subagent "Evaluate goal completion" invoked
-- `[goal] ✓ Goal achieved` on completion
+- `Audit scope:` from `manage status`; `goal-auditor` (`eval parse-audit` CLEAR) then `goal-evaluator` (`eval parse-result`)
+- `[goal] Goal achieved` on completion
 
 ## Checkpoints Expected
 

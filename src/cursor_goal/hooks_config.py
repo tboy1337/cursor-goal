@@ -15,6 +15,7 @@ import secrets
 from pathlib import Path
 from typing import Any
 
+from cursor_goal.bounded_io import read_text_capped
 from cursor_goal.logging_config import get_logger
 
 HOOK_MARKER = "cursor_goal_stop_hook"
@@ -238,7 +239,7 @@ def write_hooks_file(path: Path, data: dict[str, Any]) -> None:
 
 def read_hooks_file(path: Path) -> dict[str, Any]:
     # utf-8-sig tolerates BOM from older Windows PowerShell Set-Content writes.
-    raw: Any = json.loads(path.read_text(encoding="utf-8-sig"))
+    raw: Any = json.loads(read_text_capped(path))
     if not isinstance(raw, dict):
         raise ValueError(f"hooks.json root must be an object: {path}")
     return dict(raw)

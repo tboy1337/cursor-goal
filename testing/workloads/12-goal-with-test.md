@@ -17,10 +17,11 @@ The test file testing/scripts/test_fibonacci.py has failing tests. Fix the imple
 3. Agent runs the test command — sees failures
 4. Agent fixes the implementation
 5. Agent runs tests again — sees success
-6. Agent spawns a readonly subagent to evaluate the goal
-7. Subagent returns "YES: all tests passing"
-8. Agent marks goal as achieved via run_goal.py manage done
-9. Agent reports achievement and stops
+6. Agent reads `Audit scope:` from `manage status` (authoritative)
+7. Agent spawns `goal-auditor`, then `eval parse-audit` (CLEAR)
+8. Agent spawns readonly `goal-evaluator`; it returns `YES:`
+9. Agent marks the goal achieved via `run_goal.py manage done` (`[goal] Goal achieved`)
+10. Agent reports achievement and stops
 
 ## Features Tested
 
@@ -34,9 +35,10 @@ The test file testing/scripts/test_fibonacci.py has failing tests. Fix the imple
 
 - `[goal] Goal created` in output
 - `run_goal.py manage create` called
-- Subagent Task invoked with "Evaluate goal completion"
-- `YES:` or `NO:` in subagent response
-- `[goal] ✓ Goal achieved` in output
+- `Audit scope:` from `manage status`
+- `goal-auditor` and `eval parse-audit` before `goal-evaluator`
+- `YES:` or `NO:` in the evaluator response
+- `[goal] Goal achieved` in output
 - No AskQuestion during active goal pursuit
 
 ## Checkpoints Expected

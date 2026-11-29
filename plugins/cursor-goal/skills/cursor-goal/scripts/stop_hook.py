@@ -23,7 +23,9 @@ def _ensure_package_path() -> None:
 
 _ensure_package_path()
 
-from cursor_goal.stop import cmd_stop  # noqa: E402
+from cursor_goal.stop import (  # noqa: E402  # pylint: disable=wrong-import-position
+    cmd_stop,
+)
 
 
 def main() -> int:

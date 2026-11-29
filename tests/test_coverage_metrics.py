@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -35,7 +36,7 @@ def _temp_pkg_report(
     branches: float = 100.0,
     combined: float = 100.0,
     execute_all: bool = True,
-) -> tuple[dict, Path]:
+) -> tuple[dict[str, Any], Path]:
     """Create a one-file package and a matching coverage report."""
     pkg = tmp_path / "pkg"
     pkg.mkdir()
@@ -79,6 +80,19 @@ def test_evaluate_fails_when_branch_below_threshold(
 ) -> None:
     report, pkg = _temp_pkg_report(tmp_path, branches=90.0, combined=96.0)
     assert ccm.evaluate(report, source=pkg, threshold=95.0) == 1
+
+
+def test_def_line_alone_does_not_count_as_function_coverage(
+    ccm: ModuleType, tmp_path: Path
+) -> None:
+    """Import-time execution of a ``def`` line must not mark the function covered."""
+    report, pkg = _temp_pkg_report(tmp_path, execute_all=False)
+    mod = pkg / "mod.py"
+    report["files"][str(mod.resolve())]["executed_lines"] = [1, 4]
+    percent, covered, total = ccm._function_coverage(report, pkg)
+    assert total == 2
+    assert covered == 0
+    assert percent == 0.0
 
 
 def test_evaluate_fails_when_function_coverage_low(

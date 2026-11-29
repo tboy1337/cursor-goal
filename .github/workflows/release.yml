@@ -5,8 +5,15 @@ on:
     tags:
       - "v*"
 
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
+  id-token: write
+  attestations: write
+  artifact-metadata: write
 
 jobs:
   unix-gate:
@@ -15,9 +22,6 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-      id-token: write
-      attestations: write
-      artifact-metadata: write
     steps:
       - uses: actions/checkout@v7
 
@@ -25,6 +29,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+
+      - name: Unix install smoke
+        run: bash scripts/install-smoke.sh
 
       - name: Install build tools
         run: |
@@ -58,7 +65,7 @@ jobs:
         run: pip-audit -r scripts/pip-audit-requirements.txt --progress-spinner off
 
       - name: Bandit
-        run: bandit -r src/cursor_goal -c pyproject.toml -q
+        run: bandit -r src/cursor_goal scripts .cursor/skills/cursor-goal/scripts -c pyproject.toml -q
 
       - name: Pytest
         run: pytest tests -q --tb=short
@@ -71,26 +78,19 @@ jobs:
         run: python scripts/wake-smoke.py
 
       - name: Mypy
-        run: mypy src/cursor_goal
+        run: mypy src/cursor_goal tests scripts .cursor/skills/cursor-goal/scripts
 
       - name: Pylint
-        run: pylint src/cursor_goal
+        run: pylint src/cursor_goal scripts .cursor/skills/cursor-goal/scripts
 
       - name: Complexipy
-        run: complexipy src/cursor_goal --max-complexity-allowed 15 --quiet
+        run: complexipy src/cursor_goal scripts .cursor/skills/cursor-goal/scripts --max-complexity-allowed 15 --quiet
 
       - name: ShellCheck
-        run: |
-          shellcheck --severity=warning scripts/*.sh
-          if [ -f .cursor/skills/cursor-goal/scripts/wake_loop.sh ]; then
-            shellcheck --severity=warning .cursor/skills/cursor-goal/scripts/wake_loop.sh
-          fi
-          if [ -f plugins/cursor-goal/skills/cursor-goal/scripts/wake_loop.sh ]; then
-            shellcheck --severity=warning plugins/cursor-goal/skills/cursor-goal/scripts/wake_loop.sh
-          fi
+        run: bash scripts/run-shellcheck.sh
 
-      - name: Unix install smoke
-        run: bash scripts/install-smoke.sh
+      - name: Blinter
+        run: python -m blinter . --fail-on style --no-config
 
       - name: Build sdist and wheel
         run: python -m build
@@ -101,11 +101,6 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Generate build provenance attestation
-        uses: actions/attest@v4
-        with:
-          subject-path: "dist/*.whl,dist/*.tar.gz"
-
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -113,9 +108,20 @@ jobs:
           path: dist/*
 
   windows-gate:
-    name: Windows smoke and Pester
+    name: Windows smoke and Pester (${{ matrix.shell }})
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows PowerShell 5.1 and PowerShell 7 keep separate CurrentUser
+        # module paths. Install and run PSScriptAnalyzer in the same edition.
+        shell: [pwsh, powershell]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v7
 
@@ -136,7 +142,7 @@ jobs:
         run: pip-audit -r scripts/pip-audit-requirements.txt --progress-spinner off
 
       - name: Bandit
-        run: bandit -r src/cursor_goal -c pyproject.toml -q
+        run: bandit -r src/cursor_goal scripts .cursor/skills/cursor-goal/scripts -c pyproject.toml -q
 
       - name: Pytest
         run: pytest tests -q --tb=short
@@ -148,29 +154,35 @@ jobs:
         shell: bash
         run: python scripts/wake-smoke.py
 
+      - name: Complexipy
+        run: complexipy src/cursor_goal scripts .cursor/skills/cursor-goal/scripts --max-complexity-allowed 15 --quiet
+
+      - name: Blinter
+        run: python -m blinter . --fail-on style --no-config
+
       - name: Install PSScriptAnalyzer and Pester 5
-        shell: pwsh
         run: |
           if (-not (Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue)) {
             Register-PSRepository -Default -ErrorAction Stop
           }
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
           Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser -AllowClobber
           Install-Module -Name Pester -MinimumVersion 5.0.0 -Force -Scope CurrentUser -SkipPublisherCheck -AllowClobber
 
       - name: PowerShell tests
-        shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-powershell-tests.ps1
+          & .\scripts\run-powershell-tests.ps1
 
       - name: Windows install smoke
-        shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-smoke.ps1
+          & .\scripts\install-smoke.ps1
 
   macos-gate:
     name: macOS install smoke
     runs-on: macos-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -178,6 +190,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+
+      - name: macOS install smoke
+        run: bash scripts/install-smoke.sh
 
       - name: Install package
         run: pip install -e ".[dev]"
@@ -191,7 +206,7 @@ jobs:
         run: pip-audit -r scripts/pip-audit-requirements.txt --progress-spinner off
 
       - name: Bandit
-        run: bandit -r src/cursor_goal -c pyproject.toml -q
+        run: bandit -r src/cursor_goal scripts .cursor/skills/cursor-goal/scripts -c pyproject.toml -q
 
       - name: Pytest
         run: pytest tests -q --tb=short
@@ -203,14 +218,19 @@ jobs:
         shell: bash
         run: python scripts/wake-smoke.py
 
-      - name: macOS install smoke
-        run: bash scripts/install-smoke.sh
+      - name: Blinter
+        run: python -m blinter . --fail-on style --no-config
 
   publish:
     name: Create GitHub Release
     needs: [unix-gate, windows-gate, macos-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@v7
 
@@ -219,6 +239,11 @@ jobs:
         with:
           name: release-dist
           path: dist
+
+      - name: Generate build provenance attestation
+        uses: actions/attest@v4
+        with:
+          subject-path: "dist/*.whl,dist/*.tar.gz"
 
       - name: Create GitHub Release
         env:

@@ -171,26 +171,33 @@ def _set_created_at(state: GoalState, value: Any) -> None:
     state.created_at = _require_field_chars("created_at", str(value))
 
 
+def _strict_int(name: str, value: Any) -> int:
+    """JSON integers only. ``bool`` is an ``int`` subclass and must not count."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    return value
+
+
 def _set_turn_budget(state: GoalState, value: Any) -> None:
-    state.turn_budget = clamp_turn_budget(int(value))
+    state.turn_budget = clamp_turn_budget(_strict_int("turn_budget", value))
 
 
 def _set_turns_used(state: GoalState, value: Any) -> None:
-    turns = int(value)
+    turns = _strict_int("turns_used", value)
     if turns < 0:
         raise ValueError(f"turns_used must be >= 0, got {turns}")
     state.turns_used = turns
 
 
 def _set_wake_ticks(state: GoalState, value: Any) -> None:
-    ticks = int(value)
+    ticks = _strict_int("wake_ticks", value)
     if ticks < 0:
         raise ValueError(f"wake_ticks must be >= 0, got {ticks}")
     state.wake_ticks = ticks
 
 
 def _set_wake_budget(state: GoalState, value: Any) -> None:
-    state.wake_budget = clamp_wake_budget(int(value))
+    state.wake_budget = clamp_wake_budget(_strict_int("wake_budget", value))
 
 
 def _set_shell_ok(state: GoalState, value: Any) -> None:
@@ -232,7 +239,9 @@ def _set_last_validation_exit_code(state: GoalState, value: Any) -> None:
     if value is None or value == "":
         state.last_validation_exit_code = None
     else:
-        state.last_validation_exit_code = int(value)
+        state.last_validation_exit_code = _strict_int(
+            "last_validation_exit_code", value
+        )
 
 
 def _set_last_eval_verdict(state: GoalState, value: Any) -> None:
@@ -254,7 +263,7 @@ def _set_last_block_reason(state: GoalState, value: Any) -> None:
 
 
 def _set_block_streak(state: GoalState, value: Any) -> None:
-    streak = int(value)
+    streak = _strict_int("block_streak", value)
     if streak < 0:
         raise ValueError(f"block_streak must be >= 0, got {streak}")
     state.block_streak = streak
@@ -319,6 +328,119 @@ def _apply_field(state: GoalState, key: str, value: Any) -> None:
     setter(state, value)
 
 
+def _load_goal_counters(data: dict[str, Any]) -> dict[str, int]:
+    """Parse integer counters. Rejects bool and float (JSON ``true`` / ``1.0``)."""
+    try:
+        turn_budget = clamp_turn_budget(
+            _strict_int("turn_budget", data.get("turn_budget", 20))
+        )
+        turns_used = _strict_int("turns_used", data.get("turns_used", 0))
+        wake_ticks = _strict_int("wake_ticks", data.get("wake_ticks", 0))
+        schema_version = _strict_int(
+            "schema_version", data.get("schema_version", SCHEMA_VERSION)
+        )
+        block_raw = data.get("block_streak", 0)
+        if block_raw in ("", None):
+            block_streak = 0
+        else:
+            block_streak = _strict_int("block_streak", block_raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid goal.json numeric fields: {exc}") from exc
+    if turns_used < 0:
+        raise ValueError(f"turns_used must be >= 0, got {turns_used}")
+    if wake_ticks < 0:
+        raise ValueError(f"wake_ticks must be >= 0, got {wake_ticks}")
+    if block_streak < 0:
+        raise ValueError(f"block_streak must be >= 0, got {block_streak}")
+    if schema_version not in SUPPORTED_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"unsupported schema_version={schema_version}; "
+            f"supported={sorted(SUPPORTED_SCHEMA_VERSIONS)} "
+            "(clear ~/.cursor-goal/data/goal.json or recreate the goal)"
+        )
+    wake_budget_raw = data.get("wake_budget")
+    if wake_budget_raw is None or wake_budget_raw == "":
+        wake_budget = default_wake_budget(turn_budget)
+    else:
+        try:
+            wake_budget = clamp_wake_budget(_strict_int("wake_budget", wake_budget_raw))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid wake_budget: {exc}") from exc
+    return {
+        "turn_budget": turn_budget,
+        "turns_used": turns_used,
+        "wake_ticks": wake_ticks,
+        "wake_budget": wake_budget,
+        "block_streak": block_streak,
+    }
+
+
+def _load_optional_bool(data: dict[str, Any], key: str) -> bool:
+    if key not in data:
+        return False
+    try:
+        return _parse_active(data.get(key))
+    except ValueError as exc:
+        raise ValueError(f"invalid {key}: {exc}") from exc
+
+
+def _load_goal_flags(data: dict[str, Any]) -> dict[str, bool]:
+    if "shell_ok" not in data:
+        shell_ok = False
+    else:
+        try:
+            shell_ok = _parse_shell_ok(data.get("shell_ok"))
+        except ValueError as exc:
+            raise ValueError(f"invalid shell_ok: {exc}") from exc
+    return {
+        "shell_ok": shell_ok,
+        "condition_updated_pending": _load_optional_bool(
+            data, "condition_updated_pending"
+        ),
+        "native_continuation": _load_optional_bool(data, "native_continuation"),
+    }
+
+
+def _load_workdir(data: dict[str, Any]) -> str:
+    try:
+        return _clamp_field_chars("workdir", str(data.get("workdir", "") or "").strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid workdir: {exc}") from exc
+
+
+def _clamp_counters_to_budget(
+    turns_used: int, turn_budget: int, wake_ticks: int, wake_budget: int
+) -> tuple[int, int]:
+    if turns_used > turn_budget:
+        logger.warning(
+            "turns_used %s > turn_budget %s; clamping", turns_used, turn_budget
+        )
+        turns_used = turn_budget
+    if wake_ticks > wake_budget:
+        logger.warning(
+            "wake_ticks %s > wake_budget %s; clamping", wake_ticks, wake_budget
+        )
+        wake_ticks = wake_budget
+    return turns_used, wake_ticks
+
+
+def _load_exit_code(data: dict[str, Any]) -> int | None:
+    exit_raw = data.get("last_validation_exit_code", None)
+    if exit_raw is None or exit_raw == "":
+        return None
+    try:
+        return _strict_int("last_validation_exit_code", exit_raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid last_validation_exit_code: {exc}") from exc
+
+
+def _load_active(data: dict[str, Any]) -> bool:
+    try:
+        return _parse_active(data.get("active", True))
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+
+
 @dataclass
 class GoalState:  # pylint: disable=too-many-instance-attributes
     active: bool = True
@@ -350,103 +472,20 @@ class GoalState:  # pylint: disable=too-many-instance-attributes
         return data
 
     @classmethod
-    def from_dict(  # pylint: disable=too-many-branches,too-many-statements,too-many-locals
-        cls, data: dict[str, Any]
-    ) -> GoalState:
-        try:
-            turn_budget = clamp_turn_budget(int(data.get("turn_budget", 20)))
-            turns_used = int(data.get("turns_used", 0))
-            wake_ticks = int(data.get("wake_ticks", 0))
-            schema_version = int(data.get("schema_version", SCHEMA_VERSION))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid goal.json numeric fields: {exc}") from exc
-        if turns_used < 0:
-            raise ValueError(f"turns_used must be >= 0, got {turns_used}")
-        if wake_ticks < 0:
-            raise ValueError(f"wake_ticks must be >= 0, got {wake_ticks}")
-        if schema_version not in SUPPORTED_SCHEMA_VERSIONS:
-            raise ValueError(
-                f"unsupported schema_version={schema_version}; "
-                f"supported={sorted(SUPPORTED_SCHEMA_VERSIONS)} "
-                "(clear ~/.cursor-goal/data/goal.json or recreate the goal)"
-            )
-        try:
-            block_streak = int(data.get("block_streak", 0) or 0)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid block_streak: {exc}") from exc
-        if block_streak < 0:
-            raise ValueError(f"block_streak must be >= 0, got {block_streak}")
-        if "condition_updated_pending" not in data:
-            condition_updated_pending = False
-        else:
-            try:
-                condition_updated_pending = _parse_active(
-                    data.get("condition_updated_pending")
-                )
-            except ValueError as exc:
-                raise ValueError(f"invalid condition_updated_pending: {exc}") from exc
-
-        if "native_continuation" not in data:
-            native_continuation = False
-        else:
-            try:
-                native_continuation = _parse_active(data.get("native_continuation"))
-            except ValueError as exc:
-                raise ValueError(f"invalid native_continuation: {exc}") from exc
-
-        wake_budget_raw = data.get("wake_budget")
-        if wake_budget_raw is None or wake_budget_raw == "":
-            wake_budget = default_wake_budget(turn_budget)
-        else:
-            try:
-                wake_budget = clamp_wake_budget(int(wake_budget_raw))
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"invalid wake_budget: {exc}") from exc
-
-        if "shell_ok" not in data:
-            shell_ok = False
-        else:
-            try:
-                shell_ok = _parse_shell_ok(data.get("shell_ok"))
-            except ValueError as exc:
-                raise ValueError(f"invalid shell_ok: {exc}") from exc
-
-        workdir_raw = data.get("workdir", "")
-        try:
-            workdir = _clamp_field_chars("workdir", str(workdir_raw or "").strip())
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid workdir: {exc}") from exc
-
-        # Clamp counters that exceed their budgets (corrupt / race).
-        if turns_used > turn_budget:
-            logger.warning(
-                "turns_used %s > turn_budget %s; clamping",
-                turns_used,
-                turn_budget,
-            )
-            turns_used = turn_budget
-        if wake_ticks > wake_budget:
-            logger.warning(
-                "wake_ticks %s > wake_budget %s; clamping",
-                wake_ticks,
-                wake_budget,
-            )
-            wake_ticks = wake_budget
-
-        exit_raw = data.get("last_validation_exit_code", None)
-        exit_code: int | None
-        if exit_raw is None or exit_raw == "":
-            exit_code = None
-        else:
-            try:
-                exit_code = int(exit_raw)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"invalid last_validation_exit_code: {exc}") from exc
-        active_raw = data.get("active", True)
-        try:
-            active = _parse_active(active_raw)
-        except ValueError as exc:
-            raise ValueError(str(exc)) from exc
+    def from_dict(cls, data: dict[str, Any]) -> GoalState:
+        counters = _load_goal_counters(data)
+        turn_budget = counters["turn_budget"]
+        turns_used = counters["turns_used"]
+        wake_ticks = counters["wake_ticks"]
+        wake_budget = counters["wake_budget"]
+        block_streak = counters["block_streak"]
+        flags = _load_goal_flags(data)
+        workdir = _load_workdir(data)
+        turns_used, wake_ticks = _clamp_counters_to_budget(
+            turns_used, turn_budget, wake_ticks, wake_budget
+        )
+        exit_code = _load_exit_code(data)
+        active = _load_active(data)
         status = _parse_status(data.get("status", "unknown"))
         # Clamp oversized strings on load so stop fail-open is not tripped by
         # length alone; updates still reject via _require_field_chars setters.
@@ -472,7 +511,7 @@ class GoalState:  # pylint: disable=too-many-instance-attributes
             turns_used=turns_used,
             wake_ticks=wake_ticks,
             wake_budget=wake_budget,
-            shell_ok=shell_ok,
+            shell_ok=flags["shell_ok"],
             workdir=workdir,
             status=status,
             last_reason=_clamp_field_chars(
@@ -497,8 +536,8 @@ class GoalState:  # pylint: disable=too-many-instance-attributes
                 "last_block_turn_key",
                 str(data.get("last_block_turn_key") or ""),
             ),
-            condition_updated_pending=condition_updated_pending,
-            native_continuation=native_continuation,
+            condition_updated_pending=flags["condition_updated_pending"],
+            native_continuation=flags["native_continuation"],
             schema_version=SCHEMA_VERSION,
         )
 

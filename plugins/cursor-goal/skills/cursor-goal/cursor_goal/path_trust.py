@@ -13,6 +13,7 @@ import ctypes
 import os
 import stat
 from pathlib import Path
+from typing import Any
 
 from cursor_goal.logging_config import get_logger
 from cursor_goal.native_path import native_path, path_str_is_absolute
@@ -50,6 +51,26 @@ def _absolute_without_resolve(path: Path) -> Path:
     return native_path(os.path.join(os.getcwd(), str(expanded)))
 
 
+def _kernel32_dll() -> Any | None:
+    """Isolated kernel32, or the test double's ``windll.kernel32``.
+
+    A replaced ``windll`` (unit tests, or ``None`` when Win32 is absent) wins
+    over ``WinDLL`` so fakes are not bypassed by a real DLL load.
+    """
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    kernel = getattr(windll, "kernel32", None)
+    if kernel is None:
+        return None
+    if type(kernel).__name__ != "WinDLL":
+        return kernel
+    try:
+        return ctypes.WinDLL("kernel32", use_last_error=True)
+    except (AttributeError, OSError):
+        return kernel
+
+
 def _windows_path_is_reparse_point(path: Path) -> bool:
     """Return True when *path* is a symlink, junction, or other reparse point."""
     try:
@@ -60,12 +81,16 @@ def _windows_path_is_reparse_point(path: Path) -> bool:
         return True
     try:
         # FILE_ATTRIBUTE_REPARSE_POINT via Win32 (junctions may not be is_symlink).
-        kernel32 = getattr(ctypes, "windll", None)
+        kernel32 = _kernel32_dll()
         if kernel32 is None:
             # Host has no Win32 APIs (e.g. posix test with os.name mocked).
             return False
-        get_attrs = kernel32.kernel32.GetFileAttributesW
-        get_attrs.restype = ctypes.c_uint32
+        get_attrs = kernel32.GetFileAttributesW
+        try:
+            get_attrs.argtypes = [ctypes.c_wchar_p]
+            get_attrs.restype = ctypes.c_uint32
+        except (AttributeError, TypeError):
+            pass
         attrs = int(get_attrs(str(path)))
     except (AttributeError, OSError, ValueError, TypeError) as exc:
         logger.debug("GetFileAttributesW failed for %s: %s", path, exc)
@@ -225,7 +250,119 @@ def data_dir(*, check_writable: bool = True) -> Path:
     return path
 
 
-def data_dir_is_insecure(  # pylint: disable=too-many-return-statements,too-many-branches
+def _configured_path_reparse_insecure(configured: Path) -> bool:
+    """True when the unresolved configured path contains a symlink or reparse."""
+    if path_has_symlink_or_reparse(configured):
+        logger.warning(
+            "Goal data directory path contains symlink/reparse (%s)",
+            configured,
+        )
+        return True
+    # Re-check without mkdir/icacls. data_dir() is the writer, not this predicate.
+    if path_has_symlink_or_reparse(configured):
+        return True
+    return False
+
+
+def _supplied_path_reparse_insecure(path: Path) -> bool:
+    """True when a caller-supplied data path contains a symlink or reparse."""
+    if not path_has_symlink_or_reparse(path):
+        return False
+    logger.warning(
+        "Goal data directory path contains symlink/reparse (%s)",
+        path,
+    )
+    return True
+
+
+def _windows_target_reparse_insecure(target: Path) -> bool:
+    """True when *target* itself is a Windows reparse point."""
+    if not _windows_path_is_reparse_point(target):
+        return False
+    logger.warning(
+        "Goal data directory is a reparse point/symlink/junction (%s)",
+        target,
+    )
+    return True
+
+
+def _posix_stat_or_insecure(target: Path) -> os.stat_result | None:
+    """Return lstat, or None when the path is a symlink or cannot be stated."""
+    try:
+        if target.is_symlink():
+            logger.warning("Goal data directory is a symlink (%s)", target)
+            return None
+        return target.lstat()
+    except OSError as exc:
+        logger.warning(
+            "Could not lstat data dir %s (%s); treating as insecure",
+            target,
+            exc,
+        )
+        return None
+
+
+def _group_or_world_writable(mode: int) -> bool:
+    """True when *mode* grants group or world write."""
+    return bool(mode & (stat.S_IWOTH | stat.S_IWGRP))
+
+
+def _posix_owner_insecure(target: Path, st: os.stat_result) -> bool:
+    """True when *target* is not owned by the current user (or root) or is writable."""
+    try:
+        getuid = getattr(os, "getuid", None)
+        if getuid is None:  # pragma: no cover — Windows
+            return _group_or_world_writable(st.st_mode)
+        uid = int(getuid())  # pylint: disable=not-callable
+    except OSError:  # pragma: no cover
+        return _group_or_world_writable(st.st_mode)
+    if uid not in (st.st_uid, 0):
+        logger.warning(
+            "Goal data directory not owned by current user (%s uid=%s owner=%s)",
+            target,
+            uid,
+            st.st_uid,
+        )
+        return True
+    return _group_or_world_writable(st.st_mode)
+
+
+def _posix_data_dir_insecure(target: Path) -> bool:
+    """Unix ownership and mode check for an already-resolved data directory."""
+    st = _posix_stat_or_insecure(target)
+    if st is None:
+        return True
+    return _posix_owner_insecure(target, st)
+
+
+class _AbsentDataDir:
+    """Marker: configured data dir is missing and is not a symlink."""
+
+
+_ABSENT_DATA_DIR = _AbsentDataDir()
+
+
+def _configured_security_target(configured: Path) -> Path | _AbsentDataDir | None:
+    """Resolve the configured path, or a marker when it is missing and real."""
+    if _configured_path_reparse_insecure(configured):
+        return None
+    if configured.exists():
+        return configured
+    if configured.is_symlink():
+        return None
+    return _ABSENT_DATA_DIR
+
+
+def _data_dir_security_target(path: Path | None) -> Path | _AbsentDataDir | None:
+    """Return the path to stat, None when insecure, or the absent marker."""
+    if path is not None:
+        if _supplied_path_reparse_insecure(path):
+            return None
+        return path
+    return _configured_security_target(configured_data_dir_path())
+
+
+def data_dir_is_insecure(
     path: Path | None = None,
 ) -> bool:
     """Return True when the data dir is unsafe to trust.
@@ -238,63 +375,14 @@ def data_dir_is_insecure(  # pylint: disable=too-many-return-statements,too-many
     When *path* is None, checks the **unresolved** configured path first so
     ``resolve()`` cannot hide a leaf symlink/junction.
     """
-    if path is None:
-        configured = configured_data_dir_path()
-        if path_has_symlink_or_reparse(configured):
-            logger.warning(
-                "Goal data directory path contains symlink/reparse (%s)",
-                configured,
-            )
-            return True
-        target = data_dir(check_writable=False)
-        # data_dir may return unresolved path when links were detected above;
-        # re-check in case of races.
-        if path_has_symlink_or_reparse(configured):
-            return True
-    else:
-        if path_has_symlink_or_reparse(path):
-            logger.warning(
-                "Goal data directory path contains symlink/reparse (%s)",
-                path,
-            )
-            return True
-        target = path
-    if os.name == "nt":
-        if _windows_path_is_reparse_point(target):
-            logger.warning(
-                "Goal data directory is a reparse point/symlink/junction (%s)",
-                target,
-            )
-            return True
+    target = _data_dir_security_target(path)
+    if isinstance(target, _AbsentDataDir):
         return False
-    try:
-        if target.is_symlink():
-            logger.warning("Goal data directory is a symlink (%s)", target)
-            return True
-        st = target.lstat()
-    except OSError as exc:
-        logger.warning(
-            "Could not lstat data dir %s (%s); treating as insecure",
-            target,
-            exc,
-        )
+    if target is None:
         return True
-    try:
-        getuid = getattr(os, "getuid", None)
-        if getuid is None:  # pragma: no cover — Windows
-            return bool(st.st_mode & (stat.S_IWOTH | stat.S_IWGRP))
-        uid = int(getuid())  # pylint: disable=not-callable
-    except OSError:  # pragma: no cover
-        return bool(st.st_mode & (stat.S_IWOTH | stat.S_IWGRP))
-    if uid not in (st.st_uid, 0):
-        logger.warning(
-            "Goal data directory not owned by current user (%s uid=%s owner=%s)",
-            target,
-            uid,
-            st.st_uid,
-        )
-        return True
-    return bool(st.st_mode & (stat.S_IWOTH | stat.S_IWGRP))
+    if os.name == "nt":
+        return _windows_target_reparse_insecure(target)
+    return _posix_data_dir_insecure(target)
 
 
 def refuse_if_data_dir_insecure() -> str | None:

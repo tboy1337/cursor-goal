@@ -64,24 +64,26 @@ def test_skill_root_from_plugin_env(
     assert paths_mod.skill_root() == skill
 
 
+@pytest.mark.parametrize("version", [(3, 11, 0), (3, 14, 0), (3, 15, 0)])
 def test_python_invocation_prefers_sys_executable(
     monkeypatch: pytest.MonkeyPatch,
+    version: tuple[int, int, int],
 ) -> None:
-    monkeypatch.setattr(paths_mod.sys, "executable", r"C:\Python314\python.exe")
-    monkeypatch.setattr(paths_mod.sys, "version_info", (3, 14, 0))
-    assert paths_mod.python_invocation() == [r"C:\Python314\python.exe", "-u"]
+    monkeypatch.setattr(paths_mod.sys, "executable", r"C:\Python\python.exe")
+    monkeypatch.setattr(paths_mod.sys, "version_info", version)
+    assert paths_mod.python_invocation() == [r"C:\Python\python.exe", "-u"]
 
 
 def test_python_invocation_fallback_posix(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(paths_mod.sys, "executable", "/usr/bin/python3.11")
-    monkeypatch.setattr(paths_mod.sys, "version_info", (3, 11, 9))
+    monkeypatch.setattr(paths_mod.sys, "executable", "/usr/bin/python3.10")
+    monkeypatch.setattr(paths_mod.sys, "version_info", (3, 10, 11))
     monkeypatch.setattr(paths_mod.os, "name", "posix")
     assert paths_mod.python_invocation() == ["python3", "-u"]
 
 
 def test_python_invocation_fallback_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(paths_mod.sys, "executable", r"C:\Python311\python.exe")
-    monkeypatch.setattr(paths_mod.sys, "version_info", (3, 11, 9))
+    monkeypatch.setattr(paths_mod.sys, "executable", r"C:\Python310\python.exe")
+    monkeypatch.setattr(paths_mod.sys, "version_info", (3, 10, 11))
     monkeypatch.setattr(paths_mod.os, "name", "nt")
     assert paths_mod.python_invocation() == ["py", "-3", "-u"]
 
@@ -126,8 +128,8 @@ def test_path_has_symlink_posix_and_oserror(
     monkeypatch.setattr(state_mod.os, "name", "posix")
     assert state_mod.path_has_symlink_or_reparse(normal) is False
 
-    class BoomPath(type(normal)):
-        def is_symlink(self) -> bool:  # type: ignore[override]
+    class BoomPath(type(normal)):  # type: ignore[misc]
+        def is_symlink(self) -> bool:
             raise OSError("boom")
 
     # Force OSError in the link-check loop via monkeypatch on Path.is_symlink
@@ -154,8 +156,8 @@ def test_paths_posix_invocation_branches(monkeypatch: pytest.MonkeyPatch) -> Non
     """Cover non-Windows branches without constructing Path after os.name patch."""
     existing = Path("run_goal.py")
     monkeypatch.setattr(paths_mod.os, "name", "posix")
-    monkeypatch.setattr(paths_mod.sys, "executable", "/usr/bin/python3.11")
-    monkeypatch.setattr(paths_mod.sys, "version_info", (3, 11, 9))
+    monkeypatch.setattr(paths_mod.sys, "executable", "/usr/bin/python3.10")
+    monkeypatch.setattr(paths_mod.sys, "version_info", (3, 10, 11))
     assert paths_mod.python_invocation() == ["python3", "-u"]
     quoted = paths_mod.quote_for_shell(existing)
     assert "run_goal.py" in quoted

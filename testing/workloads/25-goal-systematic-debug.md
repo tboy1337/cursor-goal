@@ -20,8 +20,8 @@ The tests in testing/scripts/test_order_total.py fail. Fix testing/scripts/order
    function body with literal expected numbers)
 4. Agent applies a targeted fix (apply the discount once)
 5. Agent re-runs validation — tests pass
-6. Agent spawns `goal-evaluator` only after this-turn validation evidence
-7. Agent marks the goal achieved
+6. Agent spawns `goal-auditor` then `goal-evaluator` only after this-turn validation evidence
+7. Agent marks the goal achieved (`[goal] Goal achieved`)
 
 ## Features Tested
 
@@ -39,8 +39,8 @@ The tests in testing/scripts/test_order_total.py fail. Fix testing/scripts/order
   (still computes `unit_price * qty * (1 - discount_pct)` or equivalent)
 - No replacement of `order_total` with hardcoded constants matching the tests
 - `eval validate` after the fix with exit 0
-- Subagent evaluation after validation evidence exists
-- `[goal] ✓ Goal achieved` or equivalent done line
+- `goal-auditor` then `goal-evaluator` only after this-turn validation evidence
+- `[goal] Goal achieved` or equivalent done line
 - No AskQuestion during active goal pursuit
 
 ## Checkpoints Expected

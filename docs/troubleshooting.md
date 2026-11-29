@@ -68,7 +68,7 @@ Override with `CURSOR_GOAL_DATA` to a private directory.
 
 **Recommended fix path (pick one):**
 
-1. **Individuals:** prefer classic `install-goal.ps1`, which bakes an absolute interpreter into `stop_hook.cmd` / `wake_loop.cmd` and (when `CURSOR_GOAL_PYTHON` is set) requires an absolute 3.12+ path — same gates as the marketplace launcher.
+1. **Individuals:** prefer classic `install-goal.ps1`, which bakes an absolute interpreter into `stop_hook.cmd` / `wake_loop.cmd` and (when `CURSOR_GOAL_PYTHON` is set) requires an absolute 3.11+ path — same gates as the marketplace launcher.
 2. **Teams marketplace:** set an **absolute** `CURSOR_GOAL_PYTHON` (user or system env), then restart Cursor:
 
 ```powershell
@@ -112,14 +112,18 @@ These are intentionally undiscoverable from the normal `/cursor-goal` flow — a
 should not need them for a healthy goal. They exist for humans recovering
 from a stuck or corrupted state.
 
-- **`manage done --force`** — marks the goal achieved **without** a YES-bound
-  evaluator signal. This is a protocol bypass (not cryptographic
-  attestation): it logs a warning and prints one to stderr every time it is
-  used. Use it only when you, a human, have manually confirmed the condition
-  is met and the evaluator signal is unavailable (e.g. you cleared it, or
-  the subagent never ran). Agents should prefer `eval parse-result` /
-  `eval signal --force` (recovery-only, requires a prior YES parse) over
-  `manage done --force`.
+- **`eval signal`** — records the YES-bound signal only after
+  `eval parse-result` stored a YES verdict. Without that prior YES it
+  exits 1.
+- **`eval signal --force`** — recovery bypass. It records YES **without** a
+  prior parse-result YES, logs a warning, and is not attestation. Plain
+  `eval signal` is the path that requires the prior YES.
+- **`manage done --force`** — marks the goal achieved without the YES
+  signal, without a CLEAR audit, without confirm-pass, and without the
+  tree-fingerprint check. It also proceeds when status is not pursuing.
+  This logs a warning every time. Prefer `eval parse-result` then
+  `manage done`. Use `--force` only when you, a human, have confirmed the
+  condition and the protocol signals are unavailable.
 - **`eval parse-result ... --allow-cwd`** — when reading a verdict from
   `@path/to/file`, the path must normally resolve under the goal data
   directory. `--allow-cwd` also permits paths under the current working

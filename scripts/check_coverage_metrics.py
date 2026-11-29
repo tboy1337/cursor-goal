@@ -50,13 +50,109 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _function_coverage(report: dict[str, Any], source: Path) -> tuple[float, int, int]:
-    """Return (percent, covered, total) function coverage from executed lines."""
+def _is_type_checking(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    if isinstance(test, ast.Attribute):
+        return test.attr == "TYPE_CHECKING"
+    return False
+
+
+def _is_overload(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for deco in node.decorator_list:
+        name = deco.id if isinstance(deco, ast.Name) else None
+        if isinstance(deco, ast.Attribute):
+            name = deco.attr
+        if name in {"overload", "abstractmethod"}:
+            return True
+    return False
+
+
+def _docstring_lines(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[int]:
+    if not node.body:
+        return set()
+    first = node.body[0]
+    if not isinstance(first, ast.Expr) or not isinstance(first.value, ast.Constant):
+        return set()
+    if not isinstance(first.value.value, str):
+        return set()
+    end = first.end_lineno or first.lineno
+    return set(range(first.lineno, end + 1))
+
+
+def _nested_spans(node: ast.AST) -> set[int]:
+    spans: set[int] = set()
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            end = child.end_lineno or child.lineno
+            spans.update(range(child.lineno, end + 1))
+            continue
+        spans.update(_nested_spans(child))
+    return spans
+
+
+def _executable_body_lines(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[int]:
+    """Lines that must run for the function to count as covered."""
+    if not node.body:
+        return set()
+    end = node.end_lineno or node.lineno
+    lines = set(range(node.body[0].lineno, end + 1))
+    lines -= _docstring_lines(node)
+    lines -= _nested_spans(node)
+    lines.discard(node.lineno)
+    return lines
+
+
+def _collect_functions(
+    tree: ast.AST,
+) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    found: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+
+    class _Visitor(ast.NodeVisitor):  # pylint: disable=invalid-name
+        """visit_* names are the ast.NodeVisitor contract."""
+
+        def visit_If(self, node: ast.If) -> None:  # pylint: disable=invalid-name
+            if _is_type_checking(node.test):
+                return
+            self.generic_visit(node)
+
+        def visit_FunctionDef(  # pylint: disable=invalid-name
+            self, node: ast.FunctionDef
+        ) -> None:
+            if not _is_overload(node):
+                found.append(node)
+            self.generic_visit(node)
+
+        def visit_AsyncFunctionDef(  # pylint: disable=invalid-name
+            self, node: ast.AsyncFunctionDef
+        ) -> None:
+            if not _is_overload(node):
+                found.append(node)
+            self.generic_visit(node)
+
+    _Visitor().visit(tree)
+    return found
+
+
+def _measured_lines(report: dict[str, Any]) -> dict[Path, set[int]]:
     measured: dict[Path, set[int]] = {}
     for file_path, info in report.get("files", {}).items():
+        raw = Path(file_path)
+        resolved = raw.resolve() if raw.is_absolute() else (Path.cwd() / raw).resolve()
         executed = set(info.get("executed_lines", []))
-        measured[Path(file_path).resolve()] = executed
+        excluded = set(info.get("excluded_lines", []))
+        measured[resolved] = executed - excluded
+    return measured
 
+
+def _function_coverage(report: dict[str, Any], source: Path) -> tuple[float, int, int]:
+    """Return (percent, covered, total) from executable body lines only.
+
+    ``def`` headers, docstrings, nested defs, ``TYPE_CHECKING`` blocks, and
+    ``@overload`` stubs do not count. A function is covered only when one of
+    its own body lines was executed.
+    """
+    measured = _measured_lines(report)
     total = 0
     covered = 0
     missing: list[str] = []
@@ -66,12 +162,11 @@ def _function_coverage(report: dict[str, Any], source: Path) -> tuple[float, int
     for path in sorted(source.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         executed = measured.get(path.resolve(), set())
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for node in _collect_functions(tree):
+            lines = _executable_body_lines(node)
+            if not lines:
                 continue
             total += 1
-            end = node.end_lineno or node.lineno
-            lines = set(range(node.lineno, end + 1))
             if lines & executed:
                 covered += 1
             else:

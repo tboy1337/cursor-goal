@@ -17,11 +17,12 @@ import ctypes
 import json
 import os
 import signal
-import subprocess  # nosec B404 — taskkill / ownership checks only
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
+from cursor_goal.bounded_io import read_text_capped
 from cursor_goal.logging_config import get_logger
 from cursor_goal.native_path import windows_system_root_file
 from cursor_goal.state import atomic_write_text, data_dir, goal_lock
@@ -77,7 +78,7 @@ def read_orphan_wake() -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(read_text_capped(path))
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -90,6 +91,44 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _STILL_ACTIVE = 259
 
 
+def _bind_kernel32_liveness(kernel32: Any) -> None:
+    """Set Win32 signatures. Fakes without writable attributes are left alone."""
+    try:
+        kernel32.OpenProcess.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+    except (AttributeError, TypeError):
+        logger.debug("kernel32 liveness signatures not assignable")
+
+
+def _kernel32_for_liveness() -> Any | None:
+    """Isolated kernel32, or a test double hanging off ``ctypes.windll``."""
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    kernel = getattr(windll, "kernel32", None)
+    if kernel is None:
+        return None
+    if type(kernel).__name__ != "WinDLL":
+        return kernel
+    try:
+        isolated = ctypes.WinDLL("kernel32", use_last_error=True)
+    except (AttributeError, OSError):
+        return kernel
+    _bind_kernel32_liveness(isolated)
+    return isolated
+
+
 def _windows_pid_alive(pid: int) -> bool:
     """Windows liveness probe via OpenProcess + GetExitCodeProcess.
 
@@ -100,19 +139,19 @@ def _windows_pid_alive(pid: int) -> bool:
     **kills** the target process (with exit code 0) instead of merely
     checking whether it exists. Never call ``os.kill(..., 0)`` on Windows.
     """
-    kernel32 = getattr(ctypes, "windll", None)
+    kernel32 = _kernel32_for_liveness()
     if kernel32 is None:
         # Host has no Win32 APIs (e.g. posix test with os.name mocked).
         return False
     handle = None
     try:
-        handle = kernel32.kernel32.OpenProcess(
+        handle = kernel32.OpenProcess(
             _PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
         )
         if not handle:
             return False
         exit_code = ctypes.c_ulong(0)
-        ok = kernel32.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
         if not ok:
             return False
         return exit_code.value == _STILL_ACTIVE
@@ -121,14 +160,40 @@ def _windows_pid_alive(pid: int) -> bool:
         return False
     finally:
         if handle:
-            kernel32.kernel32.CloseHandle(handle)
+            kernel32.CloseHandle(handle)
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
+def _proc_state(text: str) -> str:
+    """Return the process state character after the comm field in /proc stat."""
+    end = text.rfind(")")
+    if end < 0 or end + 2 >= len(text):
+        return ""
+    return text[end + 2]
+
+
+def _read_proc_stat(pid: int) -> str | None:
+    """Read /proc/<pid>/stat. Missing or unreadable files return None."""
+    path = Path(f"/proc/{int(pid)}/stat")
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _linux_pid_is_zombie(pid: int) -> bool:
+    """True when Linux still lists *pid* but the process is a zombie.
+
+    ``os.kill(pid, 0)`` succeeds for zombies. Treating them as alive would
+    block a replacement wake loop until the parent reaps the old one.
+    """
+    text = _read_proc_stat(pid)
+    if text is None:
         return False
-    if os.name == "nt":
-        return _windows_pid_alive(pid)
+    return _proc_state(text) == "Z"
+
+
+def _unix_pid_alive(pid: int) -> bool:
+    """True when a Unix pid exists and is not a zombie."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -137,71 +202,107 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
-    return True
+    return not _linux_pid_is_zombie(pid)
 
 
-def _read_pid_record() -> (  # pylint: disable=too-many-return-statements
-    dict[str, Any] | None
-):
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return _windows_pid_alive(pid)
+    return _unix_pid_alive(pid)
+
+
+def _discard_wake_pid(path: Path, debug_message: str) -> None:
+    """Unlink a rejected wake.pid; log *debug_message* when unlink fails."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug(debug_message, exc)
+
+
+def _clear_plain_int_wake_pid(path: Path, pid: int) -> None:
+    """Drop a tokenless plain-int pid file and mark a live process orphaned."""
+    logger.warning("Clearing tokenless plain-int wake.pid=%s", pid)
+    if _pid_alive(pid):
+        mark_orphan_wake(
+            pid,
+            "tokenless plain-int wake.pid; kill refused (token required)",
+        )
+    _discard_wake_pid(path, "Could not remove tokenless wake.pid: %s")
+
+
+def _clear_empty_token_wake_pid(path: Path, pid: int) -> None:
+    """Drop a pid file with an empty ownership token."""
+    logger.warning("Clearing wake.pid pid=%s with empty ownership token", pid)
+    if _pid_alive(pid):
+        mark_orphan_wake(
+            pid,
+            "wake.pid missing ownership token; kill refused",
+        )
+    _discard_wake_pid(path, "Could not remove tokenless wake.pid: %s")
+
+
+def _parsed_pid_fields(data: dict[str, Any]) -> tuple[int, str, str] | None:
+    """Return ``(pid, token, started_at)`` or None when the pid field is unusable."""
+    try:
+        token = str(data.get("token") or "")
+        pid_raw = data["pid"]
+        if isinstance(pid_raw, bool) or not isinstance(pid_raw, int):
+            raise TypeError(f"wake.pid pid must be an integer, got {pid_raw!r}")
+        pid = pid_raw
+    except (TypeError, ValueError):
+        return None
+    started_at = str(data.get("started_at") or "")
+    return pid, token, started_at
+
+
+def _record_from_pid_object(path: Path, data: dict[str, Any]) -> dict[str, Any] | None:
+    """Accept a tokened object record, or clear and reject a tokenless one."""
+    parsed = _parsed_pid_fields(data)
+    if parsed is None:
+        return None
+    pid, token, started_at = parsed
+    if not token:
+        _clear_empty_token_wake_pid(path, pid)
+        return None
+    return {"pid": pid, "token": token, "started_at": started_at}
+
+
+def _load_wake_pid_json(path: Path) -> Any | None:
+    """Return decoded wake.pid JSON, or None when missing, empty, or unreadable."""
+    if not path.is_file():
+        return None
+    try:
+        # utf-8-sig tolerates a BOM (e.g. from a Windows editor).
+        raw = read_text_capped(path).strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("Clearing unreadable wake.pid (expected tokened JSON)")
+        _discard_wake_pid(path, "Could not remove bad wake.pid: %s")
+        return None
+
+
+def _read_pid_record() -> dict[str, Any] | None:
     """Return ``{pid, token, started_at}`` or None.
 
     Tokened JSON records only. Plain-int / tokenless files are cleared and
     treated as absent (never used for kill).
     """
     path = wake_pid_path()
-    if not path.is_file():
-        return None
-    try:
-        # utf-8-sig tolerates a BOM (e.g. from a Windows editor).
-        raw = path.read_text(encoding="utf-8-sig").strip()
-    except OSError:
-        return None
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.warning("Clearing unreadable wake.pid (expected tokened JSON)")
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.debug("Could not remove bad wake.pid: %s", exc)
+    data = _load_wake_pid_json(path)
+    if data is None:
         return None
     if isinstance(data, int):
-        logger.warning("Clearing tokenless plain-int wake.pid=%s", data)
-        if _pid_alive(int(data)):
-            mark_orphan_wake(
-                int(data),
-                "tokenless plain-int wake.pid; kill refused (token required)",
-            )
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.debug("Could not remove tokenless wake.pid: %s", exc)
+        _clear_plain_int_wake_pid(path, int(data))
         return None
     if isinstance(data, dict) and "pid" in data:
-        try:
-            token = str(data.get("token") or "")
-            pid = int(data["pid"])
-        except (TypeError, ValueError):
-            return None
-        if not token:
-            logger.warning("Clearing wake.pid pid=%s with empty ownership token", pid)
-            if _pid_alive(pid):
-                mark_orphan_wake(
-                    pid,
-                    "wake.pid missing ownership token; kill refused",
-                )
-            try:
-                path.unlink(missing_ok=True)
-            except OSError as exc:
-                logger.debug("Could not remove tokenless wake.pid: %s", exc)
-            return None
-        return {
-            "pid": pid,
-            "token": token,
-            "started_at": str(data.get("started_at") or ""),
-        }
+        return _record_from_pid_object(path, data)
     return None
 
 
@@ -305,7 +406,7 @@ def _windows_pid_looks_owned(pid: int) -> bool:
     try:
         # Cast to Any so tests can monkeypatch run → None without mypy
         # treating the None guard as unreachable.
-        completed: Any = subprocess.run(  # nosec B603 — pinned System32 powershell
+        completed: Any = subprocess.run(  # nosec B603
             [
                 powershell,
                 "-NoProfile",
@@ -340,7 +441,7 @@ def _unix_pid_looks_owned(pid: int) -> bool:
             return False
     # macOS / other Unix without /proc: fall back to ps.
     try:
-        completed: Any = subprocess.run(  # nosec B603 B607 — fixed ps argv
+        completed: Any = subprocess.run(  # nosec B603 B607
             ["ps", "-p", str(int(pid)), "-o", "command="],
             capture_output=True,
             text=True,
@@ -364,63 +465,104 @@ def _pid_looks_owned(pid: int) -> bool:
     return _unix_pid_looks_owned(pid)  # pragma: no cover — Unix CI
 
 
-def _kill_pid(pid: int, *, token: str | None = None) -> None:
-    """Signal a wake loop process. Verify ownership before kill (PID reuse)."""
+def _kill_precheck(pid: int, token: str | None) -> bool:
+    """Return True when kill must stop. Logs the token refusal only."""
     if pid <= 0:
-        return
+        return True
     if pid == os.getpid():
         logger.debug("Skipping kill of current process pid=%s", pid)
-        return
+        return True
     if not _pid_alive(pid):
-        return
-
+        return True
     if not token:
         logger.warning(
             "Refusing to kill pid=%s: wake ownership token is required",
             pid,
         )
-        return
+        return True
+    return False
 
+
+def _kill_token_mismatch(pid: int, token: str) -> bool:
+    """Return True when wake.pid ownership does not match *token*."""
     record = _read_pid_record()
-    if record is not None:
-        stored = str(record.get("token") or "")
-        if stored and stored != token:
-            logger.warning("Refusing to kill pid=%s: wake token mismatch", pid)
-            return
-        if int(record.get("pid", -1)) != pid:
-            logger.warning(
-                "Refusing to kill pid=%s: wake.pid points elsewhere",
-                pid,
-            )
-            return
+    if record is None:
+        return False
+    stored = str(record.get("token") or "")
+    if stored and stored != token:
+        logger.warning("Refusing to kill pid=%s: wake token mismatch", pid)
+        return True
+    if int(record.get("pid", -1)) != pid:
+        logger.warning(
+            "Refusing to kill pid=%s: wake.pid points elsewhere",
+            pid,
+        )
+        return True
+    return False
 
-    if os.name == "nt":
-        if not _windows_pid_looks_owned(pid):
-            logger.warning(
-                "Refusing Windows kill of pid=%s: ownership check failed "
-                "(possible PID reuse)",
-                pid,
-            )
-            return
-        taskkill = _pinned_taskkill()
-        if taskkill is None:
-            logger.warning(
-                "Refusing Windows kill of pid=%s: pinned taskkill.exe missing",
-                pid,
-            )
-            return
-        try:
-            subprocess.run(  # nosec B603 — pinned System32 taskkill, integer PID
-                [taskkill, "/PID", str(int(pid)), "/T", "/F"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            logger.debug("taskkill failed for pid %s: %s", pid, exc)
+
+def _windows_taskkill(pid: int) -> None:
+    """taskkill a Windows pid that still looks like this wake loop."""
+    if not _windows_pid_looks_owned(pid):
+        logger.warning(
+            "Refusing Windows kill of pid=%s: ownership check failed "
+            "(possible PID reuse)",
+            pid,
+        )
         return
+    taskkill = _pinned_taskkill()
+    if taskkill is None:
+        logger.warning(
+            "Refusing Windows kill of pid=%s: pinned taskkill.exe missing",
+            pid,
+        )
+        return
+    try:
+        subprocess.run(  # nosec B603
+            [taskkill, "/PID", str(int(pid)), "/T", "/F"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug("taskkill failed for pid %s: %s", pid, exc)
 
+
+def _escalate_unix_sigkill(pid: int) -> None:
+    """SIGKILL a pid that is still alive after the SIGTERM grace period."""
+    # A hung loop (e.g. blocked in a syscall) can survive SIGTERM; escalate
+    # to SIGKILL after a bounded grace period so disarm never leaves an
+    # orphaned process behind.
+    deadline = time.monotonic() + _SIGTERM_GRACE_S
+    while time.monotonic() < deadline:  # pragma: no cover — Unix CI
+        if not _pid_alive(pid):
+            return
+        time.sleep(_SIGTERM_POLL_S)
+    if not _pid_alive(pid):  # pragma: no cover — Unix CI
+        return
+    logger.warning(
+        "wake pid=%s still alive %.1fs after SIGTERM; escalating to SIGKILL",
+        pid,
+        _SIGTERM_GRACE_S,
+    )
+    # getattr, not signal.SIGKILL directly: this branch only runs on Unix
+    # at runtime (Windows returns earlier via taskkill above), but
+    # typeshed hides SIGKILL from the signal module stub entirely when
+    # type-checking for win32, so a direct attribute reference is a false
+    # positive on Windows dev machines / CI legs.
+    sigkill = getattr(signal, "SIGKILL", None)
+    if sigkill is None:  # pragma: no cover — defensive; Unix always has it
+        logger.debug("SIGKILL unavailable on this platform for pid %s", pid)
+        return
+    try:
+        os.kill(pid, sigkill)
+    except OSError as exc:
+        logger.debug("SIGKILL failed for wake pid %s: %s", pid, exc)
+
+
+def _unix_signal_kill(pid: int) -> None:
+    """SIGTERM, then SIGKILL, a Unix pid that still looks like this wake loop."""
     if not _unix_pid_looks_owned(pid):  # pragma: no cover — Unix CI
         logger.warning(
             "Refusing Unix kill of pid=%s: ownership check failed "
@@ -433,30 +575,18 @@ def _kill_pid(pid: int, *, token: str | None = None) -> None:
     except OSError as exc:  # pragma: no cover
         logger.debug("Could not signal wake pid %s: %s", pid, exc)
         return
-    # A hung loop (e.g. blocked in a syscall) can survive SIGTERM; escalate
-    # to SIGKILL after a bounded grace period so disarm never leaves an
-    # orphaned process behind.
-    deadline = time.monotonic() + _SIGTERM_GRACE_S
-    while time.monotonic() < deadline:  # pragma: no cover — Unix CI
-        if not _pid_alive(pid):
-            return
-        time.sleep(_SIGTERM_POLL_S)
-    if _pid_alive(pid):  # pragma: no cover — Unix CI
-        logger.warning(
-            "wake pid=%s still alive %.1fs after SIGTERM; escalating to SIGKILL",
-            pid,
-            _SIGTERM_GRACE_S,
-        )
-        # getattr, not signal.SIGKILL directly: this branch only runs on Unix
-        # at runtime (Windows returns earlier via taskkill above), but
-        # typeshed hides SIGKILL from the signal module stub entirely when
-        # type-checking for win32, so a direct attribute reference is a false
-        # positive on Windows dev machines / CI legs.
-        sigkill = getattr(signal, "SIGKILL", None)
-        if sigkill is None:  # pragma: no cover — defensive; Unix always has it
-            logger.debug("SIGKILL unavailable on this platform for pid %s", pid)
-            return
-        try:
-            os.kill(pid, sigkill)
-        except OSError as exc:
-            logger.debug("SIGKILL failed for wake pid %s: %s", pid, exc)
+    _escalate_unix_sigkill(pid)
+
+
+def _kill_pid(pid: int, *, token: str | None = None) -> None:
+    """Signal a wake loop process. Verify ownership before kill (PID reuse)."""
+    if _kill_precheck(pid, token):
+        return
+    if not token:
+        return
+    if _kill_token_mismatch(pid, token):
+        return
+    if os.name == "nt":
+        _windows_taskkill(pid)
+        return
+    _unix_signal_kill(pid)

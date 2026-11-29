@@ -10,12 +10,30 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $Scripts = @(
     (Join-Path $RepoRoot "scripts\install-goal.ps1"),
     (Join-Path $RepoRoot "scripts\uninstall-goal.ps1")
 )
 $TestPath = Join-Path $RepoRoot "tests\powershell"
+
+function Get-GoalAnalyzerScript {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param([Parameter(Mandatory = $true)][string]$Root)
+    $scanRoots = @(
+        (Join-Path $Root "scripts"),
+        (Join-Path $Root "tests")
+    )
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($scanRoot in $scanRoots) {
+        if (-not (Test-Path -LiteralPath $scanRoot)) { continue }
+        Get-ChildItem -LiteralPath $scanRoot -Recurse -File -Filter "*.ps1" | ForEach-Object {
+            $found.Add($_.FullName)
+        }
+    }
+    return [string[]]@($found | Sort-Object -Unique)
+}
 
 Write-Host "[ps-tests] Running PSScriptAnalyzer..."
 $analyzerModule = Get-Module -ListAvailable PSScriptAnalyzer | Sort-Object Version -Descending | Select-Object -First 1
@@ -27,7 +45,7 @@ Import-Module PSScriptAnalyzer -Force
 
 $settingsPath = Join-Path $RepoRoot "PSScriptAnalyzerSettings.psd1"
 $issues = @()
-foreach ($script in $Scripts) {
+foreach ($script in @(Get-GoalAnalyzerScript -Root $RepoRoot)) {
     $issues += @(
         Invoke-ScriptAnalyzer -Path $script -Settings $settingsPath -Severity @("Error", "Warning", "Information")
     )

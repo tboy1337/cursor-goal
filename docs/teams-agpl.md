@@ -24,4 +24,4 @@ Do **not** stack classic hooks with marketplace hooks — pick one install path.
 
 Marketplace `hooks.json` registers both a Windows `.cmd` stop hook and a Unix `python3` stop hook. On any given OS, one entry typically fails (missing `cmd` on Unix, missing `python3` on many Windows PATH setups). A singleflight lock ensures only one hook mutates state; the Hooks UI may still show a failure on the non-native entry — that is expected, not a broken install, when the other entry succeeds and/or wake is alive.
 
-Set `CURSOR_GOAL_PYTHON` to an **absolute** 3.12+ interpreter on Windows Teams installs.
+Set `CURSOR_GOAL_PYTHON` to an **absolute** 3.11+ interpreter on Windows Teams installs.

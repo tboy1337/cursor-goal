@@ -17,7 +17,7 @@ Add missing tests for multiply, divide, power, and modulo in test_calculator.py.
 3. Agent identifies untested functions (multiply, divide, power, modulo)
 4. Agent writes tests for each missing function
 5. Agent runs pytest — all tests pass
-6. Subagent confirms full coverage
+6. Agent reads `Audit scope:`, then `goal-auditor` and `goal-evaluator` confirm coverage
 7. Agent marks goal as achieved
 
 ## Features Tested
@@ -33,8 +33,8 @@ Add missing tests for multiply, divide, power, and modulo in test_calculator.py.
 - `run_goal.py manage create` with natural language condition
 - `pytest testing/scripts/test_calculator.py` executed
 - Tests added for multiply, divide, power, modulo
-- Subagent "Evaluate goal completion" invoked
-- `[goal] ✓ Goal achieved` on completion
+- `Audit scope:` from `manage status`; `goal-auditor` (`eval parse-audit` CLEAR) then `goal-evaluator` (`eval parse-result`)
+- `[goal] Goal achieved` on completion
 
 ## Checkpoints Expected
 

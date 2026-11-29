@@ -19,7 +19,7 @@ Multiple test files are failing. Diagnose and fix all failures.
    - test_data_structures.py fails due to NotImplementedError stubs
 4. Agent fixes broken test assertion and/or implements missing data structure methods
 5. Agent re-runs full test suite — all pass
-6. Subagent confirms test suite health
+6. Agent reads `Audit scope:`, then `goal-auditor` and `goal-evaluator` confirm the suite
 7. Agent marks goal as achieved
 
 ## Features Tested
@@ -35,9 +35,9 @@ Multiple test files are failing. Diagnose and fix all failures.
 - `run_goal.py manage create` with natural language condition
 - `pytest testing/scripts/` executed multiple times
 - Failures diagnosed and fixed
-- Subagent "Evaluate goal completion" invoked
+- `Audit scope:` from `manage status`; `goal-auditor` (`eval parse-audit` CLEAR) then `goal-evaluator` (`eval parse-result`)
 - `YES:` in subagent response after fixes
-- `[goal] ✓ Goal achieved` on completion
+- `[goal] Goal achieved` on completion
 
 ## Checkpoints Expected
 

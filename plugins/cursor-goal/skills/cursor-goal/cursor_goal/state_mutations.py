@@ -55,6 +55,9 @@ def create_goal_atomic(
             return existing, "exists"
         state_mod._clear_eval_signal_unlocked()
         state_mod._clear_audit_signal_unlocked()
+        from cursor_goal.stop import clear_stop_bookkeeping  # isort: skip
+
+        clear_stop_bookkeeping()
         state_mod._save_goal_unlocked(state)
         return state, "ok"
 

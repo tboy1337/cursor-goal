@@ -5,14 +5,14 @@ Test that the turn budget mechanism works correctly — goal should stop when bu
 ## Prompt
 
 ```
-/cursor-goal "implement a full REST API with 10 endpoints" --budget 3
+/cursor-goal "implement a full REST API with 10 endpoints" --budget 3 --no-native
 
 Build a complete REST API.
 ```
 
 ## Expected Behavior
 
-1. Agent creates goal with budget 3
+1. Agent creates the goal with budget 3 on the hooks path (`--no-native` when CreateGoal is available; native budgets are advisory and do not emit `[GOAL BUDGET]`)
 2. Agent works on turn 1 — stop hook increments to 1/3
 3. Agent works on turn 2 — stop hook increments to 2/3
 4. Agent works on turn 3 — budget hit, stop hook sets status to "budget-limited"

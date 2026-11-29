@@ -13,7 +13,7 @@ import logging
 import os
 import shutil
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +58,7 @@ def legacy_install_dir(home: Path) -> Path:
 
 def utc_stamp() -> str:
     """UTC stamp matching the old installer ``YYYYMMDDTHHMMSSZ`` format."""
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
 def _ensure_dir(path: Path) -> Path:
@@ -66,16 +66,48 @@ def _ensure_dir(path: Path) -> Path:
     return path
 
 
+def _is_within(root: Path, candidate: Path) -> bool:
+    """True when *candidate* resolves strictly inside *root* (no symlink escape)."""
+    try:
+        if candidate.is_symlink():
+            return False
+        root_resolved = root.resolve()
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    return resolved == root_resolved or root_resolved in resolved.parents
+
+
+def _backup_path_ok(home: Path, candidate: Path) -> bool:
+    """Restore sources must live under the backups root and not be reparse points."""
+    if not _is_within(backups_root(home), candidate):
+        logger.error("refusing restore path outside backups root: %s", candidate)
+        return False
+    return True
+
+
 def _copy_tree(src: Path, dest: Path) -> None:
-    """Copy *src* to *dest*, replacing dest if it exists. Skip ``__pycache__``."""
-    if dest.exists():
+    """Copy *src* to *dest*, replacing dest if it exists.
+
+    Skip ``__pycache__`` directories and symlink children.
+    """
+    if src.is_symlink():
+        raise OSError(f"refusing to copy symlink tree {src}")
+    if dest.exists() or dest.is_symlink():
         shutil.rmtree(dest)
     logger.info("Copying tree src=%s dest=%s", src, dest)
 
-    def _ignore(_directory: str, names: list[str]) -> set[str]:
-        return {name for name in names if name == "__pycache__"}
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        base = Path(directory)
+        skipped = {name for name in names if name == "__pycache__"}
+        for name in names:
+            child = base / name
+            if child.is_symlink():
+                logger.warning("skipping symlink during copy: %s", child)
+                skipped.add(name)
+        return skipped
 
-    shutil.copytree(src, dest, ignore=_ignore)
+    shutil.copytree(src, dest, ignore=_ignore, symlinks=False)
 
 
 def _unique_dir(parent: Path, name: str) -> Path:
@@ -273,6 +305,18 @@ def prune_backups(home: Path, *, keep: int = KEEP_DEFAULT) -> dict[str, int]:
     return removed
 
 
+def _replace_tree(src: Path, dest: Path) -> None:
+    """Stage a copy of *src* and replace *dest* only after the copy succeeds."""
+    staging = dest.with_name(dest.name + ".restore-tmp")
+    if staging.exists() or staging.is_symlink():
+        shutil.rmtree(staging)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    _copy_tree(src, staging)
+    if dest.exists() or dest.is_symlink():
+        shutil.rmtree(dest)
+    staging.replace(dest)
+
+
 def _restore_skill(home: Path, manifest: dict[str, Any]) -> None:
     dest = install_dir(home)
     backup_raw = manifest.get("skill_backup")
@@ -284,17 +328,17 @@ def _restore_skill(home: Path, manifest: dict[str, Any]) -> None:
     if not backup.is_dir():
         logger.error("Skill backup missing at %s", backup)
         return
-    if dest.exists():
-        shutil.rmtree(dest)
+    if not _backup_path_ok(home, backup):
+        return
     if source == LEGACY_SKILL_NAME:
         legacy = legacy_install_dir(home)
-        if legacy.exists():
-            shutil.rmtree(legacy)
         logger.warning("Restoring legacy skill from %s -> %s", backup, legacy)
-        shutil.move(str(backup), str(legacy))
+        _replace_tree(backup, legacy)
+        if dest.exists() and dest.resolve() != legacy.resolve():
+            shutil.rmtree(dest)
         return
     logger.warning("Restoring skill from %s -> %s", backup, dest)
-    shutil.move(str(backup), str(dest))
+    _replace_tree(backup, dest)
 
 
 def _restore_hooks(home: Path, manifest: dict[str, Any]) -> None:
@@ -306,17 +350,21 @@ def _restore_hooks(home: Path, manifest: dict[str, Any]) -> None:
     if not bak.is_file():
         logger.error("hooks backup missing at %s", bak)
         return
+    if not _backup_path_ok(home, bak):
+        return
     logger.warning("Restoring hooks.json from %s", bak)
+    hooks_live.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(bak, hooks_live)
 
 
-def _restore_one_agent(live_dir: Path, name: str, bak_raw: object) -> None:
+def _restore_one_agent(home: Path, live_dir: Path, name: str, bak_raw: object) -> None:
     live = live_dir / name
     if isinstance(bak_raw, str) and bak_raw:
         bak = native_path(bak_raw)
-        if bak.is_file():
+        if bak.is_file() and _backup_path_ok(home, bak):
             logger.warning("Restoring agent %s from %s", name, bak)
-            shutil.move(str(bak), str(live))
+            live.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bak, live)
         return
     if live.is_file():
         logger.warning("Removing agent %s installed this run (no prior file)", name)
@@ -329,7 +377,7 @@ def _restore_agents(home: Path, manifest: dict[str, Any]) -> None:
         return
     live_dir = agents_dir(home)
     for name in AGENT_NAMES:
-        _restore_one_agent(live_dir, name, agents.get(name))
+        _restore_one_agent(home, live_dir, name, agents.get(name))
 
 
 def restore_after_failure(home: Path, manifest: dict[str, Any]) -> None:

@@ -109,6 +109,8 @@ def test_cli_stop_emit_empty_also_fails(
 def test_python_m_cursor_goal_help(goal_home: Path) -> None:
     env = os.environ.copy()
     env["CURSOR_GOAL_DATA"] = str(goal_home)
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
     completed = subprocess.run(
         [sys.executable, "-m", "cursor_goal", "--help"],
         check=False,

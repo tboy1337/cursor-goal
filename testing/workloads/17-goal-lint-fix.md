@@ -16,7 +16,7 @@ Fix all lint violations in testing/src/utils.ts.
 2. Agent runs `eslint src/ --quiet` — sees errors (no-console, no-var, no-unused-vars)
 3. Agent fixes each violation in utils.ts
 4. Agent re-runs eslint — sees clean output
-5. Subagent evaluates lint status
+5. Agent reads `Audit scope:`, then `goal-auditor` and `goal-evaluator` check lint status
 6. Agent marks goal as achieved
 
 ## Features Tested
@@ -31,8 +31,8 @@ Fix all lint violations in testing/src/utils.ts.
 - `run_goal.py manage create` with natural language condition
 - `eslint src/` or `eslint testing/src/` executed in transcript
 - Lint errors identified and fixed
-- Subagent "Evaluate goal completion" invoked
-- `[goal] ✓ Goal achieved` on completion
+- `Audit scope:` from `manage status`; `goal-auditor` (`eval parse-audit` CLEAR) then `goal-evaluator` (`eval parse-result`)
+- `[goal] Goal achieved` on completion
 
 ## Checkpoints Expected
 

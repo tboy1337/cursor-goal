@@ -4,15 +4,27 @@ from __future__ import annotations
 
 import io
 import json
+import logging
+import os
+import stat
+import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
 import pytest
 from pytest_mock import MockerFixture
 
+from cursor_goal import doctor as doctor_mod
+from cursor_goal import eval_evidence as eval_evidence_mod
 from cursor_goal import hooks_config as hooks_mod
+from cursor_goal import logging_config as logging_mod
 from cursor_goal import win_acl
+from cursor_goal.bounded_io import read_text_capped
+from cursor_goal.fs_lock import _lock_contention, try_lock_acquire
 from cursor_goal.hooks_config import write_hooks_file
 from cursor_goal.state import (
     GoalLockTimeoutError,
@@ -25,6 +37,32 @@ from cursor_goal.state import (
 from cursor_goal.stop import _drain_ms
 from cursor_goal.validation import redact_command, run_validation
 from tests.conftest import run_cli
+
+
+class _ListHandler(logging.Handler):
+    """Collect log records from a swallowed-error path."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@contextmanager
+def _captured_logs(logger_name: str) -> Iterator[list[logging.LogRecord]]:
+    """Yield records from *logger_name*, including debug, then restore it."""
+    logger = logging.getLogger(logger_name)
+    previous = logger.level
+    logger.setLevel(logging.DEBUG)
+    handler = _ListHandler()
+    logger.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous)
 
 
 def test_apply_field_variants(goal_home: Path) -> None:
@@ -101,12 +139,12 @@ def test_windows_lock_timeout_message(monkeypatch: pytest.MonkeyPatch) -> None:
             return None
 
     def boom(*_a: object, **_k: object) -> None:
-        raise OSError("lock busy")
+        raise PermissionError(13, "lock busy")
 
     fake_msvcrt = type(sys)("msvcrt")
-    fake_msvcrt.locking = boom  # type: ignore[attr-defined]
-    fake_msvcrt.LK_LOCK = 1  # type: ignore[attr-defined]
-    fake_msvcrt.LK_NBLCK = 2  # type: ignore[attr-defined]
+    fake_msvcrt.locking = boom
+    fake_msvcrt.LK_LOCK = 1
+    fake_msvcrt.LK_NBLCK = 2
     monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(state_mod, "LOCK_TIMEOUT_SEC", 0.05)
@@ -574,9 +612,9 @@ def test_unix_lock_timeout_nonblocking(
         raise BlockingIOError("busy")
 
     fake_fcntl = type(sys)("fcntl")
-    fake_fcntl.flock = always_busy  # type: ignore[attr-defined]
-    fake_fcntl.LOCK_EX = 2  # type: ignore[attr-defined]
-    fake_fcntl.LOCK_NB = 4  # type: ignore[attr-defined]
+    fake_fcntl.flock = always_busy
+    fake_fcntl.LOCK_EX = 2
+    fake_fcntl.LOCK_NB = 4
     monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(state_mod, "LOCK_TIMEOUT_SEC", 0.15)
@@ -631,10 +669,10 @@ def test_harden_windows_acl_cached(
     state_mod._ACL_HARDEN_FAILURES.clear()
     state_mod._harden_windows_acl(goal_home)
     state_mod._harden_windows_acl(goal_home)
-    # First harden: inheritance strip + grant; second is cached (no more calls).
-    assert len(calls) == 2
-    assert any("/inheritance:r" in c for c in calls)
-    assert any("/grant:r" in c for c in calls)
+    # One icacls invocation strips inheritance and grants; the second call is cached.
+    assert len(calls) == 1
+    assert "/inheritance:r" in calls[0]
+    assert "/grant:r" in calls[0]
     assert state_mod.acl_harden_failure_message(goal_home) is None
 
 
@@ -643,7 +681,11 @@ def test_restore_windows_acl_inheritance_fail(
 ) -> None:
     from cursor_goal import win_acl
 
-    def bad_run(*_a: object, **_k: object) -> object:
+    calls: list[list[str]] = []
+
+    def bad_run(cmd: list[str], **_k: object) -> object:
+        calls.append(list(cmd))
+
         class Result:
             returncode = 5
             stderr = "restore failed"
@@ -652,7 +694,12 @@ def test_restore_windows_acl_inheritance_fail(
         return Result()
 
     monkeypatch.setattr(win_acl.subprocess, "run", bad_run)
-    win_acl.restore_windows_acl_inheritance("icacls", goal_home)
+    with _captured_logs("cursor_goal.win_acl") as records:
+        win_acl.restore_windows_acl_inheritance("icacls", goal_home)
+    assert calls == [["icacls", str(goal_home), "/inheritance:e"]]
+    assert any(
+        "ACL inheritance restore failed" in record.getMessage() for record in records
+    )
 
 
 def test_restore_windows_acl_inheritance_raises(
@@ -660,11 +707,19 @@ def test_restore_windows_acl_inheritance_raises(
 ) -> None:
     from cursor_goal import win_acl
 
-    def boom(*_a: object, **_k: object) -> object:
+    calls: list[list[str]] = []
+
+    def boom(cmd: list[str], **_k: object) -> object:
+        calls.append(list(cmd))
         raise OSError("icacls gone")
 
     monkeypatch.setattr(win_acl.subprocess, "run", boom)
-    win_acl.restore_windows_acl_inheritance("icacls", goal_home)
+    with _captured_logs("cursor_goal.win_acl") as records:
+        win_acl.restore_windows_acl_inheritance("icacls", goal_home)
+    assert calls == [["icacls", str(goal_home), "/inheritance:e"]]
+    assert any(
+        "Failed to restore ACL inheritance" in record.getMessage() for record in records
+    )
 
 
 def test_windows_username_rejects_metacharacters(
@@ -766,9 +821,9 @@ def test_harden_windows_acl_strip_then_grant(
     state_mod._HARDENED_PATHS.clear()
     state_mod._ACL_HARDEN_FAILURES.clear()
     state_mod._harden_windows_acl(goal_home)
-    assert len(calls) == 2
-    assert calls[0][2] == "/inheritance:r"
-    assert calls[1][2] == "/grant:r"
+    assert len(calls) == 1
+    assert "/inheritance:r" in calls[0]
+    assert "/grant:r" in calls[0]
     assert str(goal_home) in state_mod._HARDENED_PATHS
 
 
@@ -812,9 +867,9 @@ def test_harden_windows_acl_grant_fails_after_strip(
         n["i"] += 1
 
         class Result:
-            # 1=strip ok, 2=grant fail, 3=inheritance restore
-            returncode = 0 if n["i"] in {1, 3} else 5
-            stderr = "grant failed" if n["i"] == 2 else ""
+            # 1=combined harden fails, 2=inheritance restore
+            returncode = 5 if n["i"] == 1 else 0
+            stderr = "grant failed" if n["i"] == 1 else ""
             stdout = ""
 
         return Result()
@@ -866,7 +921,9 @@ def test_harden_windows_acl_strip_fails_records_failure(
     state_mod._harden_windows_acl(goal_home)
     assert str(goal_home) not in state_mod._HARDENED_PATHS
     assert state_mod.acl_harden_failure_message(goal_home) is not None
-    assert "inheritance strip failed" in state_mod.acl_harden_failure_message(goal_home)
+    message = state_mod.acl_harden_failure_message(goal_home)
+    assert message is not None
+    assert "icacls harden failed" in message
 
 
 def test_default_wake_budget_helpers() -> None:
@@ -892,11 +949,11 @@ def test_default_wake_budget_helpers() -> None:
     _apply_field(state, "shell_ok", "off")
     assert state.shell_ok is False
     _apply_field(state, "shell_ok", "true")
-    assert state.shell_ok is True
+    assert cast(object, state.shell_ok) is True
     _apply_field(state, "shell_ok", "on")
-    assert state.shell_ok is True
+    assert cast(object, state.shell_ok) is True
     _apply_field(state, "shell_ok", 1)
-    assert state.shell_ok is True
+    assert cast(object, state.shell_ok) is True
     _apply_field(state, "wake_ticks", 3)
     assert state.wake_ticks == 3
     try:
@@ -943,19 +1000,8 @@ def test_harden_acl_oserror_after_strip(
 ) -> None:
     from cursor_goal import state as state_mod
 
-    n = {"i": 0}
-
     def fake_run(cmd: list[str], **_k: object) -> object:
         del cmd
-        n["i"] += 1
-        if n["i"] == 1:
-
-            class Ok:
-                returncode = 0
-                stderr = ""
-                stdout = ""
-
-            return Ok()
         raise OSError("grant boom")
 
     monkeypatch.setattr(state_mod.os, "name", "nt")
@@ -1378,9 +1424,11 @@ def test_manage_status_redacts_reason(goal_home: Path) -> None:
 
 def test_doctor_redacts_goal_condition(goal_home: Path) -> None:
     run_cli("manage", "create", "ship with api_key=doctorsecret99")
-    code, out, _err = run_cli("manage", "doctor")
-    assert "doctorsecret99" not in out
-    assert code in {0, 1}
+    code, out, err = run_cli("manage", "doctor")
+    combined = out + err
+    assert code == 0
+    assert "doctorsecret99" not in combined
+    assert "api_key=<redacted>" in combined
 
 
 def test_doctor_hard_fails_orphan_wake(goal_home: Path) -> None:
@@ -1434,7 +1482,7 @@ def test_harden_windows_acl_force_reharden(
     acl_mod.ACL_HARDEN_FAILURES.clear()
     assert acl_mod.harden_windows_acl(goal_home) is True
     first = len(calls)
-    assert first >= 2
+    assert first == 1
     assert acl_mod.harden_windows_acl(goal_home) is True
     assert len(calls) == first  # cached
     assert acl_mod.harden_windows_acl(goal_home, force=True) is True
@@ -1717,7 +1765,7 @@ def test_windows_logon_name_empty_after_strip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fill(buf: object, _size: object) -> int:
-        buf.value = "   "  # type: ignore[attr-defined]
+        buf.value = "   "
         return 1
 
     _patch_logon_ctypes(monkeypatch, fill)
@@ -1732,9 +1780,9 @@ def test_windows_logon_name_buffer_too_small_then_ok(
     def get_user_name(buf: object, size: object) -> int:
         calls["n"] += 1
         if calls["n"] == 1:
-            size.value = 32  # type: ignore[attr-defined]
+            size.value = 32
             return 0
-        buf.value = "RetryUser"  # type: ignore[attr-defined]
+        buf.value = "RetryUser"
         return 1
 
     _patch_logon_ctypes(monkeypatch, get_user_name)
@@ -1745,7 +1793,7 @@ def test_windows_logon_name_buffer_retry_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def get_user_name(_buf: object, size: object) -> int:
-        size.value = 32  # type: ignore[attr-defined]
+        size.value = 32
         return 0
 
     _patch_logon_ctypes(monkeypatch, get_user_name)
@@ -1754,7 +1802,7 @@ def test_windows_logon_name_buffer_retry_fails(
 
 def test_windows_logon_name_zero_size(monkeypatch: pytest.MonkeyPatch) -> None:
     def get_user_name(_buf: object, size: object) -> int:
-        size.value = 0  # type: ignore[attr-defined]
+        size.value = 0
         return 0
 
     _patch_logon_ctypes(monkeypatch, get_user_name)
@@ -1800,3 +1848,436 @@ def test_windows_system_root_file_requires_existing_file(
     assert found == icacls
     assert windows_system_root_file("System32", "missing.exe") is None
     assert windows_system_root_file() is None
+
+
+def _mklink_junction(link: Path, target: Path) -> None:
+    """Create an unprivileged NTFS junction. Caller must rmdir the link."""
+    target.mkdir(parents=True, exist_ok=True)
+    completed = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    if completed.returncode != 0:
+        pytest.fail(completed.stderr or completed.stdout or "mklink /J failed")
+
+
+def _rmdir_junction(link: Path) -> None:
+    """Remove a junction without following it into the target."""
+    subprocess.run(
+        ["cmd", "/c", "rmdir", str(link)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS junctions require Windows")
+def test_ntfs_junction_data_dir_and_workdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A junction data dir or workdir is insecure, including via an ancestor."""
+    from cursor_goal.path_trust import assert_workdir_usable, data_dir_is_insecure
+
+    monkeypatch.delenv("CURSOR_GOAL_ALLOW_ANY_WORKDIR", raising=False)
+    real = tmp_path / "real-target"
+    link = tmp_path / "data-link"
+    _mklink_junction(link, real)
+    ancestor_real = tmp_path / "ancestor-real"
+    ancestor_link = tmp_path / "ancestor-link"
+    _mklink_junction(ancestor_link, ancestor_real)
+    nested = ancestor_link / "child"
+    try:
+        assert data_dir_is_insecure(link) is True
+        with pytest.raises(ValueError, match="junction|reparse"):
+            assert_workdir_usable(str(link))
+        nested.mkdir()
+        assert data_dir_is_insecure(nested) is True
+        with pytest.raises(ValueError, match="junction|reparse"):
+            assert_workdir_usable(str(nested))
+    finally:
+        _rmdir_junction(link)
+        _rmdir_junction(ancestor_link)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS junctions require Windows")
+def test_ntfs_junction_eval_evidence_rejects_escape(tmp_path: Path) -> None:
+    """EXPLORED cites must not escape the workdir through a junction or .."""
+    from cursor_goal.eval_evidence import existing_explored_files
+
+    outside = tmp_path / "outside"
+    secret = outside / "secret.txt"
+    secret.parent.mkdir()
+    secret.write_text("secret\n", encoding="utf-8")
+    workdir = tmp_path / "workdir"
+    inside = workdir / "inside.txt"
+    workdir.mkdir()
+    inside.write_text("ok\n", encoding="utf-8")
+    escape = workdir / "escape"
+    _mklink_junction(escape, outside)
+    try:
+        root = workdir.resolve()
+        leaked = existing_explored_files(
+            "EXPLORED:\n- escape/secret.txt\n- ../outside/secret.txt\n",
+            [root],
+        )
+        secret_resolved = secret.resolve()
+        assert secret_resolved.is_file()
+        assert all(path.resolve() != secret_resolved for path in leaked)
+        assert leaked == []
+        kept = existing_explored_files("EXPLORED:\n- inside.txt\n", [root])
+        assert inside.resolve() in {path.resolve() for path in kept}
+    finally:
+        _rmdir_junction(escape)
+
+
+def _acl_report(path: Path) -> str:
+    """Return Get-Acl inheritance and ACE lines for *path*."""
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    powershell = (
+        Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    script = (
+        "$a = Get-Acl -LiteralPath $env:GOAL_ACL_PATH\n"
+        "Write-Output ('protected=' + $a.AreAccessRulesProtected)\n"
+        "foreach ($ace in $a.Access) {\n"
+        "  Write-Output ($ace.IdentityReference.ToString() + '|' +"
+        " $ace.FileSystemRights.ToString() + '|' + $ace.IsInherited)\n"
+        "}\n"
+    )
+    env = os.environ.copy()
+    env["GOAL_ACL_PATH"] = str(path)
+    completed = subprocess.run(
+        [str(powershell), "-NoProfile", "-Command", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout
+
+
+@pytest.mark.skipif(os.name != "nt", reason="icacls ACL harden requires Windows")
+def test_harden_windows_acl_real_icacls_and_get_acl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real icacls strips inheritance and grants the current user."""
+    from cursor_goal.win_acl import (
+        ACL_HARDEN_FAILURES,
+        HARDENED_PATHS,
+        harden_windows_acl,
+    )
+
+    monkeypatch.delenv("CURSOR_GOAL_SKIP_ACL", raising=False)
+    target = tmp_path / "acl-private"
+    target.mkdir()
+    HARDENED_PATHS.discard(str(target))
+    ACL_HARDEN_FAILURES.pop(str(target), None)
+    assert harden_windows_acl(target, force=True) is True
+    icacls = subprocess.run(
+        ["icacls", str(target)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert icacls.returncode == 0, icacls.stderr
+    assert "(OI)(CI)(F)" in icacls.stdout
+    assert "(I)" not in icacls.stdout
+    report = _acl_report(target)
+    assert "protected=True" in report
+    username = os.environ.get("USERNAME", "")
+    assert username.lower() in report.lower()
+    assert "FullControl|False" in report
+    assert report.count("|True") == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="icacls ACL harden requires Windows")
+def test_harden_windows_acl_skip_leaves_inheritance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CURSOR_GOAL_SKIP_ACL must not strip inheritance."""
+    from cursor_goal.win_acl import harden_windows_acl
+
+    monkeypatch.setenv("CURSOR_GOAL_SKIP_ACL", "1")
+    target = tmp_path / "acl-skipped"
+    target.mkdir()
+    assert harden_windows_acl(target, force=True) is True
+    report = _acl_report(target)
+    assert "protected=False" in report
+
+
+def test_read_text_capped_rejects_symlink_and_special(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "note.txt"
+    target.write_text("hello", encoding="utf-8")
+    monkeypatch.setattr(os.path, "islink", lambda _path: True)
+    with pytest.raises(OSError, match="symlink"):
+        read_text_capped(target)
+
+    monkeypatch.setattr(os.path, "islink", lambda _path: False)
+
+    def boom_lstat(_path: str) -> os.stat_result:
+        raise OSError("gone")
+
+    monkeypatch.setattr(os, "lstat", boom_lstat)
+    with pytest.raises(OSError, match="gone"):
+        read_text_capped(target)
+
+
+def test_read_text_capped_rejects_directory_and_oversize(tmp_path: Path) -> None:
+    with pytest.raises(OSError, match="non-regular"):
+        read_text_capped(tmp_path)
+    target = tmp_path / "big.txt"
+    target.write_bytes(b"abcdef")
+    with pytest.raises(OSError, match="exceeds"):
+        read_text_capped(target, max_bytes=3)
+
+
+def test_read_text_capped_rejects_growth_after_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "grew.txt"
+    target.write_bytes(b"abcdef")
+
+    class _Info:
+        st_mode = stat.S_IFREG
+        st_size = 2
+
+    monkeypatch.setattr(os.path, "islink", lambda _path: False)
+    monkeypatch.setattr(os, "lstat", lambda _path: _Info())
+    with pytest.raises(OSError, match="exceeds"):
+        read_text_capped(target, max_bytes=2)
+
+
+def test_lock_contention_uses_winerror_and_ignores_other() -> None:
+    busy = OSError("busy")
+    busy.winerror = 32
+    assert _lock_contention(busy) is True
+    other = OSError("other")
+    other.errno = 1
+    assert _lock_contention(other) is False
+
+
+def test_try_lock_acquire_reports_busy(tmp_path: Path) -> None:
+    path = tmp_path / "goal.lock"
+    first = path.open("a+b")
+    second = path.open("a+b")
+    try:
+        assert try_lock_acquire(first) is True
+        assert try_lock_acquire(second) is False
+    finally:
+        first.close()
+        second.close()
+
+
+def test_log_file_truncates_when_oversized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_path = tmp_path / "goal.log"
+    log_path.write_bytes(b"x" * 32)
+    monkeypatch.setenv("CURSOR_GOAL_LOG_FILE", str(log_path))
+    monkeypatch.setattr(logging_mod, "_MAX_LOG_BYTES", 8)
+    monkeypatch.setattr(
+        "cursor_goal.path_trust.path_has_symlink_or_reparse", lambda _path: False
+    )
+    handle = logging_mod._open_log_file()
+    assert handle is not None
+    handle.close()
+    assert log_path.stat().st_size == 0
+
+
+def test_reset_for_tests_swallows_close_errors() -> None:
+    class _Boom:
+        def close(self) -> None:
+            raise OSError("close")
+
+    logging_mod._LOG_FILE_HANDLE = _Boom()  # type: ignore[assignment]
+    logging_mod._reset_for_tests()
+    assert logging_mod._LOG_FILE_HANDLE is None
+
+
+def test_kernel32_dll_honors_fakes_and_load_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cursor_goal import path_trust
+
+    monkeypatch.setattr(path_trust.ctypes, "windll", None)
+    assert path_trust._kernel32_dll() is None
+
+    class _FakeKernel:
+        pass
+
+    class _FakeWindll:
+        kernel32 = _FakeKernel()
+
+    monkeypatch.setattr(path_trust.ctypes, "windll", _FakeWindll())
+    assert isinstance(path_trust._kernel32_dll(), _FakeKernel)
+
+    class WinDLL:
+        pass
+
+    class _NamedWindll:
+        kernel32 = WinDLL()
+
+    def boom(*_a: object, **_k: object) -> object:
+        raise OSError("no kernel32")
+
+    monkeypatch.setattr(path_trust.ctypes, "windll", _NamedWindll())
+    monkeypatch.setattr(path_trust.ctypes, "WinDLL", boom)
+    assert isinstance(path_trust._kernel32_dll(), WinDLL)
+
+
+def test_single_line_filter_scrubs_dict_args() -> None:
+    record = logging.LogRecord(
+        "cursor_goal", logging.INFO, __file__, 1, "a\nb", None, None
+    )
+    record.args = {"msg": "x\ry", "n": 1}
+    assert logging_mod._SingleLineFilter().filter(record) is True
+    assert record.msg == "a\\nb"
+    assert record.args["msg"] == "x\\ry"
+    assert record.args["n"] == 1
+
+
+def test_validation_mode_shell_when_argv_split_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = GoalState(condition="ship it")
+    state.shell_ok = True
+    state.validation_command = "npm test && npm run lint"
+    monkeypatch.setattr(doctor_mod, "deny_shell_enabled", lambda: False)
+    assert doctor_mod._validation_mode(state) == "shell"
+
+
+def test_skill_layout_warnings_swallow_scan_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skills = tmp_path / ".cursor" / "skills"
+    skills.mkdir(parents=True)
+    monkeypatch.setattr(doctor_mod, "_user_home", lambda: tmp_path)
+    real_iterdir = Path.iterdir
+
+    def boom(self: Path) -> object:
+        if self == skills:
+            raise OSError("scan")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", boom)
+    assert doctor_mod._skill_layout_warnings() == []
+
+
+def test_audit_evidence_roots_skip_unusable_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = GoalState(condition="ship it")
+    state.workdir = "not-a-usable-workdir"
+    monkeypatch.setattr(
+        eval_evidence_mod,
+        "assert_workdir_usable",
+        lambda _path: (_ for _ in ()).throw(ValueError("bad")),
+    )
+    roots = eval_evidence_mod._audit_evidence_roots(state)
+    assert roots
+
+    state.workdir = str(Path.cwd())
+    monkeypatch.setattr(eval_evidence_mod, "assert_workdir_usable", lambda path: path)
+    same = eval_evidence_mod._audit_evidence_roots(state)
+    assert len(same) == 1
+    real_resolve = Path.resolve
+    calls = {"n": 0}
+
+    def flaky_resolve(self: Path, strict: bool = False) -> Path:
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise OSError("second resolve")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", flaky_resolve)
+    skipped = eval_evidence_mod._audit_evidence_roots(state)
+    assert skipped == []
+    monkeypatch.setattr(Path, "resolve", real_resolve)
+
+    class _BadCwd:
+        def resolve(self) -> Path:
+            raise OSError("cwd")
+
+    monkeypatch.setattr(eval_evidence_mod.Path, "cwd", lambda: _BadCwd())
+    collapsed = eval_evidence_mod._audit_evidence_roots(state)
+    assert len(collapsed) == 1
+
+
+def test_explored_block_and_cited_files(tmp_path: Path) -> None:
+    blank = "EXPLORED:\n\nVERDICT: CLEAR\n"
+    assert eval_evidence_mod.extract_explored_block(blank) == ""
+    assert eval_evidence_mod.cited_path_tokens("()") == []
+    assert eval_evidence_mod.existing_explored_files("no header", [tmp_path]) == []
+    root = tmp_path
+    cited = root / "src" / "app.py"
+    cited.parent.mkdir()
+    cited.write_text("x", encoding="utf-8")
+    text = f"EXPLORED:\n- {cited}\n- {cited}\n- https://example.com/a\n"
+    found = eval_evidence_mod.existing_explored_files(text, [root])
+    assert found == [cited.resolve()]
+    assert (
+        eval_evidence_mod._resolve_cited_file("C:/no/such/file.py:12", [root]) is None
+    )
+    real_resolve = Path.resolve
+
+    def boom_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "explode":
+            raise OSError("resolve")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(Path, "resolve", boom_resolve)
+    try:
+        assert eval_evidence_mod._resolve_cited_file("explode", [root]) is None
+    finally:
+        monkeypatch.undo()
+
+
+def test_data_dir_absent_is_not_insecure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cursor_goal import path_trust
+
+    missing = tmp_path / "missing-data"
+    monkeypatch.setenv("CURSOR_GOAL_DATA", str(missing.resolve()))
+    assert path_trust.data_dir_is_insecure() is False
+    assert path_trust._configured_security_target(missing) is not None
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == missing)
+    assert path_trust._configured_security_target(missing) is None
+    monkeypatch.setattr(path_trust, "path_has_symlink_or_reparse", lambda _p: True)
+    with pytest.raises(ValueError, match="symlink"):
+        path_trust.normalize_workdir(str(tmp_path / "work"))
+
+    class _Windll:
+        kernel32 = None
+
+    monkeypatch.setattr(path_trust.ctypes, "windll", _Windll())
+    assert path_trust._kernel32_dll() is None
+
+
+def test_skill_root_skips_plugin_without_entrypoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cursor_goal.paths import skill_root
+
+    monkeypatch.delenv("CURSOR_GOAL_HOME", raising=False)
+    monkeypatch.setenv("CURSOR_PLUGIN_ROOT", str(tmp_path))
+    found = skill_root()
+    assert found != tmp_path / "skills" / "cursor-goal"

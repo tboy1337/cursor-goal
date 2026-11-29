@@ -107,13 +107,15 @@ def test_create_force_wake_disarm_oserror(
     monkeypatch.setattr(manage_mod, "wake_disarm", boom)
     code, out, _err = run_cli("manage", "create", "second", "--force")
     assert code == 0
-    assert "second" in out or "Created" in out or code == 0
+    assert "Goal created:" in out
+    assert "Condition: second" in out
+    assert load_goal_json(goal_home)["condition"] == "second"
 
 
 def test_done_without_active_goal(goal_home: Path) -> None:
     code, out, _err = run_cli("manage", "done", "--force")
     assert code == 1
-    assert "No active goal" in out or "No active" in out or code == 1
+    assert "No active goal to mark done." in out
 
 
 def test_manage_doctor_ok(goal_home: Path) -> None:
@@ -651,7 +653,7 @@ def test_manage_doctor_fail_open_and_acl(
 def test_hooks_look_configured_read_oserror(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cursor_goal import manage as manage_mod
+    from cursor_goal import doctor as doctor_mod
 
     fake_home = tmp_path / "home"
     cursor = fake_home / ".cursor"
@@ -659,15 +661,12 @@ def test_hooks_look_configured_read_oserror(
     hooks = cursor / "hooks.json"
     hooks.write_text("{}", encoding="utf-8")
 
-    def boom_read(self: Path, *_a: object, **_k: object) -> str:
-        if self.name == "hooks.json":
-            raise OSError("denied")
-        return Path.read_text(self, *_a, **_k)
+    def boom_read(_path: object, **_k: object) -> str:
+        raise OSError("denied")
 
-    from cursor_goal import doctor as doctor_mod
-
+    monkeypatch.delenv("CURSOR_PLUGIN_ROOT", raising=False)
     monkeypatch.setattr(doctor_mod, "_user_home", lambda: fake_home)
-    monkeypatch.setattr(Path, "read_text", boom_read)
+    monkeypatch.setattr(doctor_mod, "read_text_capped", boom_read)
     assert doctor_mod._hooks_look_configured() is None
 
 
@@ -1233,24 +1232,26 @@ def test_create_cwd_oserror(goal_home: Path, monkeypatch: pytest.MonkeyPatch) ->
         def resolve() -> Path:
             raise OSError("cwd gone")
 
-    monkeypatch.setattr(manage_mod.Path, "cwd", lambda: BoomCwd())  # type: ignore[misc,assignment]
+    monkeypatch.setattr(manage_mod.Path, "cwd", lambda: BoomCwd())
     code, out, _err = run_cli("manage", "create", "no-cwd")
     assert code == 0
     data = load_goal_json(goal_home)
-    assert data.get("workdir", "") == "" or "Workdir" not in out or code == 0
+    assert data.get("workdir", "") == ""
+    assert "Workdir:" not in out
 
 
 def test_doctor_harness_value_error(
     goal_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cursor_goal import manage as manage_mod
+    from cursor_goal import doctor as doctor_mod
 
     def boom() -> dict[str, str]:
         raise ValueError("no skill")
 
-    monkeypatch.setattr(manage_mod, "harness_cmd_report", boom)
+    monkeypatch.setattr(doctor_mod, "harness_cmd_report", boom)
     code, out, _err = run_cli("manage", "doctor")
-    assert "Harness path unresolved" in out or code in (0, 1)
+    assert code == 0
+    assert "Harness path unresolved: no skill" in out
 
 
 def test_doctor_relative_cursor_goal_python(
@@ -1321,7 +1322,8 @@ def test_doctor_no_python_on_path(
     monkeypatch.setattr(doctor_mod.shutil, "which", lambda _name: None)
     monkeypatch.setattr(doctor_mod, "_stale_baked_python_failures", lambda: [])
     code, out, _err = run_cli("manage", "doctor")
-    assert "No py/python/python3 on PATH" in out or code in (0, 1)
+    assert code == 0
+    assert "No py/python/python3 on PATH" in out
 
 
 def test_maybe_arm_wake_oserror(
@@ -1605,7 +1607,7 @@ def test_manage_create_refuses_paused_overwrite(goal_home: Path) -> None:
     code, _out, err = run_cli("manage", "create", "second")
     assert code == 1
     assert "already exists" in err
-    assert "paused" in err.lower() or load_goal_json(goal_home)["condition"] == "first"
+    assert "Existing status: paused" in err
     assert load_goal_json(goal_home)["condition"] == "first"
 
 
@@ -2310,7 +2312,7 @@ def test_create_native_skips_wake_and_status_succeeds(
     doctor_code, doctor_out, doctor_err = run_cli("manage", "doctor")
     combined = doctor_out + doctor_err
     assert "Wake not armed while pursuing" not in combined
-    assert doctor_code == 0 or "native" in combined.lower()
+    assert doctor_code == 0
 
 
 def test_create_native_env_disabled_keeps_wake(

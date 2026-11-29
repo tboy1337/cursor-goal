@@ -7,10 +7,12 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
+from cursor_goal.bounded_io import read_text_capped
+from cursor_goal.fs_lock import lock_release, try_lock_acquire
 from cursor_goal.logging_config import get_logger
 from cursor_goal.models import AUDIT_SUBAGENT_TYPE, EVAL_SUBAGENT_TYPE
 from cursor_goal.state import (
@@ -47,7 +49,7 @@ def _now_iso_micros() -> str:
     benefit from finer resolution when debugging rapid successive hook
     invocations.
     """
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 MAX_STDIN_BYTES = 1 * 1024 * 1024
@@ -56,6 +58,8 @@ DEFAULT_DRAIN_MS_WINDOWS = 250
 MAX_DRAIN_MS = 2000
 STOP_SINGLEFLIGHT_NAME = "stop-emit.lock"
 SUBAGENT_STOP_SINGLEFLIGHT_NAME = "subagent-stop-emit.lock"
+SUBAGENT_STOP_DEDUPE_NAME = "subagent-stop-generation.json"
+_DEDUPE_TTL_SEC = 120.0
 STOP_DEDUPE_NAME = "stop-generation.json"
 LAST_SUBAGENT_STOP_RESPONSE_NAME = "last-subagent-stop-response.json"
 _FAIL_OPEN_CONTINUE_NAME = "stop-failopen-continues"
@@ -177,22 +181,43 @@ def _write_last_stop_response(payload: dict[str, Any]) -> None:
         logger.debug("Could not write %s: %s", LAST_STOP_RESPONSE_NAME, exc)
 
 
-def _stop_dedupe_path() -> Path:
-    return data_dir() / STOP_DEDUPE_NAME
+def _stop_dedupe_path(name: str = STOP_DEDUPE_NAME) -> Path:
+    return data_dir() / name
 
 
-def _read_stop_dedupe() -> dict[str, Any] | None:
-    path = _stop_dedupe_path()
+def _read_stop_dedupe(name: str = STOP_DEDUPE_NAME) -> dict[str, Any] | None:
+    path = _stop_dedupe_path(name)
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(read_text_capped(path))
     except (OSError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
 
 
-def _write_stop_dedupe(generation_id: str, response: dict[str, Any]) -> None:
+def clear_stop_bookkeeping() -> None:
+    """Remove stop dedupe, fail-open counter, and subagent response files."""
+    root = data_dir(check_writable=False)
+    names = (
+        STOP_DEDUPE_NAME,
+        SUBAGENT_STOP_DEDUPE_NAME,
+        _FAIL_OPEN_CONTINUE_NAME,
+        LAST_SUBAGENT_STOP_RESPONSE_NAME,
+    )
+    for name in names:
+        path = root / name
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.debug("Could not remove %s: %s", name, exc)
+
+
+def _write_stop_dedupe(
+    generation_id: str,
+    response: dict[str, Any],
+    name: str = STOP_DEDUPE_NAME,
+) -> None:
     payload = {
         "generation_id": generation_id,
         "response": response,
@@ -200,13 +225,15 @@ def _write_stop_dedupe(generation_id: str, response: dict[str, Any]) -> None:
     }
     try:
         atomic_write_text(
-            _stop_dedupe_path(), json.dumps(payload, ensure_ascii=False) + "\n"
+            _stop_dedupe_path(name), json.dumps(payload, ensure_ascii=False) + "\n"
         )
     except OSError as exc:
         logger.debug("Could not persist stop dedupe stamp: %s", exc)
 
 
-def _cached_stop_response_for(generation_id: str) -> dict[str, Any] | None:
+def _cached_stop_response_for(
+    generation_id: str, name: str = STOP_DEDUPE_NAME
+) -> dict[str, Any] | None:
     """Return the cached response for *generation_id*, or None if unseen.
 
     Guards against *sequential* dual marketplace stop hooks: the singleflight
@@ -221,18 +248,25 @@ def _cached_stop_response_for(generation_id: str) -> dict[str, Any] | None:
     if not generation_id:
         return None
     with goal_lock():
-        dedupe = _read_stop_dedupe()
+        dedupe = _read_stop_dedupe(name)
     if dedupe is None or str(dedupe.get("generation_id") or "") != generation_id:
+        return None
+    if not _dedupe_stamp_is_fresh(dedupe.get("ts")):
+        logger.info("Stop dedupe stamp expired or naive for %s", generation_id[:8])
         return None
     response = dedupe.get("response")
     return response if isinstance(response, dict) else {}
 
 
-def _remember_stop_response(generation_id: str, response: dict[str, Any]) -> None:
+def _remember_stop_response(
+    generation_id: str,
+    response: dict[str, Any],
+    name: str = STOP_DEDUPE_NAME,
+) -> None:
     if not generation_id:
         return
     with goal_lock():
-        _write_stop_dedupe(generation_id, response)
+        _write_stop_dedupe(generation_id, response, name)
 
 
 def emit(payload: dict[str, Any]) -> None:
@@ -310,40 +344,18 @@ def _try_acquire_singleflight(
     path.parent.mkdir(parents=True, exist_ok=True)
     # Lock must stay open until emit finishes (dual marketplace singleflight).
     handle = open(path, "a+b")  # pylint: disable=consider-using-with
-    try:
-        if sys.platform == "win32":
-            import msvcrt  # isort: skip  # pylint: disable=import-outside-toplevel
-
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:  # pragma: no cover — exercised on Unix CI
-            import fcntl  # isort: skip  # pylint: disable=import-outside-toplevel
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
-        logger.info("Stop singleflight: another stop hook holds the lock")
-        return None
-    return handle
+    if try_lock_acquire(handle):
+        return handle
+    handle.close()
+    logger.info("Stop singleflight: another stop hook holds the lock")
+    return None
 
 
 def _release_singleflight(handle: IO[bytes] | None) -> None:
     if handle is None:
         return
     try:
-        if sys.platform == "win32":
-            import msvcrt  # isort: skip  # pylint: disable=import-outside-toplevel
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:  # pragma: no cover — exercised on Unix CI
-            import fcntl  # isort: skip  # pylint: disable=import-outside-toplevel
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        lock_release(handle)
     except OSError:
         pass
     try:
@@ -483,10 +495,17 @@ def handle_subagent_stop(payload: dict[str, Any] | None) -> dict[str, Any]:
         return {}
     block = _condition_followup_block(state)
     if subagent_type == AUDIT_SUBAGENT_TYPE:
+        broad_note = ""
+        if is_broad_condition(state.condition):
+            broad_note = (
+                " Broad scope also needs `eval audit-prompt --confirm` and "
+                "`eval parse-audit --confirm` before `manage done`."
+            )
         message = (
             "[GOAL] The remaining-work auditor finished. Run `eval parse-audit` "
             "on its response now — REMAINING: implement that list; CLEAR: spawn "
-            "goal-evaluator. Status is still pursuing. "
+            "goal-evaluator."
+            f"{broad_note} Status is still pursuing. "
             f"{NO_AGENT_PAUSE_RULE} {block}"
         )
     else:
@@ -565,6 +584,50 @@ def _payload_after_stop_turn(state: GoalState, budget_hit: bool) -> dict[str, An
     return _continue_followup(state, remaining)
 
 
+def _charge_stop_turn(state: GoalState) -> bool:
+    """Apply one stop-hook turn. Return True when a budget limit was hit.
+
+    Raises ValueError("inactive") when the goal is not pursuing so the caller
+    can fail open without saving.
+    """
+    if not state.active or state.status != "pursuing":
+        raise ValueError("inactive")
+    state.turns_used = int(state.turns_used) + 1
+    # Native continuation: keep an advisory turn count but never
+    # budget-limit or emit a competing followup (CreateGoal owns keep-going).
+    if state.native_continuation:
+        return False
+    # Stop path charges turns only; wake budget is enforced in wake.py.
+    if not budgets_exhausted(
+        state.turns_used,
+        state.turn_budget,
+        state.wake_ticks,
+        state.wake_budget,
+    ):
+        return False
+    state.status = "budget-limited"
+    state.active = False
+    if state.turns_used >= state.turn_budget:
+        state.last_reason = (
+            f"turn budget exhausted ({state.turns_used}/{state.turn_budget})"
+        )
+        return True
+    state.last_reason = (
+        f"wake budget exhausted ({state.wake_ticks}/{state.wake_budget})"
+    )
+    return True
+
+
+class _StopTurn:
+    """Callable mutator that records whether the stop turn hit a budget."""
+
+    def __init__(self) -> None:
+        self.budget_hit = False
+
+    def __call__(self, state: GoalState) -> None:
+        self.budget_hit = _charge_stop_turn(state)
+
+
 def handle_stop(
     payload: dict[str, Any] | None,
 ) -> dict[str, Any]:
@@ -584,38 +647,9 @@ def handle_stop(
     if status != "completed":
         return {}
 
-    budget_hit = False
-
-    def mutator(state: GoalState) -> None:
-        nonlocal budget_hit
-        if not state.active or state.status != "pursuing":
-            raise ValueError("inactive")
-        state.turns_used = int(state.turns_used) + 1
-        # Native continuation: keep an advisory turn count but never
-        # budget-limit or emit a competing followup (CreateGoal owns keep-going).
-        if state.native_continuation:
-            return
-        # Stop path charges turns only; wake budget is enforced in wake.py.
-        if budgets_exhausted(
-            state.turns_used,
-            state.turn_budget,
-            state.wake_ticks,
-            state.wake_budget,
-        ):
-            state.status = "budget-limited"
-            state.active = False
-            budget_hit = True
-            if state.turns_used >= state.turn_budget:
-                state.last_reason = (
-                    f"turn budget exhausted ({state.turns_used}/{state.turn_budget})"
-                )
-            else:
-                state.last_reason = (
-                    f"wake budget exhausted ({state.wake_ticks}/{state.wake_budget})"
-                )
-
+    charge = _StopTurn()
     try:
-        state = mutate_goal(mutator)
+        state = mutate_goal(charge)
         with goal_lock():
             _clear_fail_open_continues()
     except ValueError:
@@ -625,7 +659,7 @@ def handle_stop(
 
     if state is None:
         return {}
-    return _payload_after_stop_turn(state, budget_hit)
+    return _payload_after_stop_turn(state, charge.budget_hit)
 
 
 def cmd_stop(_argv: list[str] | None = None) -> int:
@@ -674,8 +708,8 @@ def cmd_stop(_argv: list[str] | None = None) -> int:
         return emit_empty()
 
     payload_dict = payload if isinstance(payload, dict) else None
-    is_subagent_event = (
-        isinstance(payload_dict, dict) and "subagent_type" in payload_dict
+    is_subagent_event = isinstance(payload_dict, dict) and bool(
+        payload_dict.get("subagent_type")
     )
 
     if is_subagent_event:
@@ -689,11 +723,31 @@ def _handle_subagent_stop_invocation(payload_dict: dict[str, Any] | None) -> int
         logger.info("Subagent-stop singleflight miss: silent exit (no stdout)")
         return 0
     try:
-        try:
-            response = handle_subagent_stop(payload_dict)
-        except Exception as exc:  # noqa: BLE001 — fail-open for subagentStop hook
-            logger.error("Unhandled subagent-stop error: %s", exc)
-            response = {}
+        generation_id = _stop_dedupe_key(payload_dict)
+        cached = (
+            _cached_stop_response_for(generation_id, SUBAGENT_STOP_DEDUPE_NAME)
+            if generation_id
+            else None
+        )
+        if cached is not None:
+            logger.info(
+                "Subagent-stop dedupe hit for generation_id=%s...; re-emitting "
+                "cached response",
+                generation_id[:8],
+            )
+            response: dict[str, Any] | object = cached
+        else:
+            try:
+                response = handle_subagent_stop(payload_dict)
+            except Exception as exc:  # noqa: BLE001 — fail-open for subagentStop hook
+                logger.error("Unhandled subagent-stop error: %s", exc)
+                response = {}
+            if generation_id:
+                _remember_stop_response(
+                    generation_id,
+                    response if isinstance(response, dict) else {},
+                    SUBAGENT_STOP_DEDUPE_NAME,
+                )
         try:
             emit_subagent_stop(response if isinstance(response, dict) else {})
         except OSError as exc:
@@ -717,12 +771,32 @@ def _stop_generation_id(payload_dict: dict[str, Any] | None) -> str:
     return raw_gen.strip() if isinstance(raw_gen, str) else ""
 
 
+def _dedupe_stamp_is_fresh(raw_ts: object) -> bool:
+    """True when *raw_ts* is an aware timestamp within the dedupe TTL."""
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return False
+    try:
+        stamped = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if stamped.tzinfo is None:
+        return False
+    age = (datetime.now(UTC) - stamped.astimezone(UTC)).total_seconds()
+    return 0 <= age <= _DEDUPE_TTL_SEC
+
+
 def _stop_payload_fallback_key(payload_dict: dict[str, Any]) -> str:
     """Stable key when Cursor omits ``generation_id`` (sequential dual hooks)."""
+    loop_count = payload_dict.get("loop_count")
+    if isinstance(loop_count, bool) or not isinstance(loop_count, int):
+        return ""
+    state = snapshot_goal()
+    content_hash = state.content_hash() if state is not None else ""
     canonical = {
+        "content_hash": content_hash,
         "conversation_id": payload_dict.get("conversation_id"),
         "hook_event_name": payload_dict.get("hook_event_name"),
-        "loop_count": payload_dict.get("loop_count"),
+        "loop_count": loop_count,
         "status": payload_dict.get("status"),
     }
     blob = json.dumps(canonical, sort_keys=True, default=str, separators=(",", ":"))

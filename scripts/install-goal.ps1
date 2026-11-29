@@ -36,12 +36,43 @@ function Get-GoalInstallHoldDuration {
     return 10
 }
 
+function Test-GoalInstallShouldHold {
+    <#
+    .SYNOPSIS
+    Hold a double-clicked console open. Skip in CI, when asked, and when non-interactive.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    if ($env:CURSOR_GOAL_NO_HOLD -eq '1') { return $false }
+    if ($env:CI -eq 'true') { return $false }
+    foreach ($arg in @([Environment]::GetCommandLineArgs())) {
+        if ($arg -eq '-NonInteractive' -or $arg -eq '-noninteractive') { return $false }
+    }
+    if (-not [Environment]::UserInteractive) { return $false }
+    return $true
+}
+
 function Wait-GoalInstallExit {
     [CmdletBinding()]
     param()
     $seconds = Get-GoalInstallHoldDuration
     Write-GoalInfo ("Waiting {0} seconds before exit so this window stays readable." -f $seconds)
     Start-Sleep -Seconds $seconds
+}
+
+function New-GoalDirectory {
+    <#
+    .SYNOPSIS
+    Create a directory without wildcard expansion.
+
+    Windows PowerShell 5.1 New-Item has no -LiteralPath parameter.
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if ($PSCmdlet.ShouldProcess($Path, "Create directory")) {
+        [void][System.IO.Directory]::CreateDirectory($Path)
+    }
 }
 
 function Get-GoalPsLiteral {
@@ -57,6 +88,9 @@ function Write-Utf8NoBomFile {
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$Content
     )
+    if ($Path -like "*.cmd") {
+        $Content = ($Content -replace "`r`n", "`n") -replace "`n", "`r`n"
+    }
     $utf8 = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($Path, $Content, $utf8)
 }
@@ -76,7 +110,7 @@ function Find-GoalPython {
         try {
             $versionArgs = $c.Args + @(
                 "-c",
-                "import sys; print('%d.%d' % sys.version_info[:2]); print(sys.executable); raise SystemExit(0 if sys.version_info >= (3, 12) else 1)"
+                "import sys; print('%d.%d' % sys.version_info[:2]); print(sys.executable); raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
             )
             $out = @(& $c.File @versionArgs 2>$null)
             if ($LASTEXITCODE -eq 0 -and $out.Count -ge 2) {
@@ -98,6 +132,65 @@ function Find-GoalPython {
     return $null
 }
 
+function Format-GoalHookToken {
+    <#
+    .SYNOPSIS
+    Quote a hooks.json command token when it contains cmd metacharacters.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory = $true)][string]$Token)
+    if ($Token -match '[\s&|<>^();,!%]') {
+        return '"' + $Token + '"'
+    }
+    return $Token
+}
+
+function Test-GoalBakedText {
+    <#
+    .SYNOPSIS
+    Reject quotes and newlines before a path is written into a .cmd file.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Value,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    $quote = [char]34
+    $cr = [char]13
+    $lf = [char]10
+    if ($Value.Contains($quote) -or $Value.Contains($cr) -or $Value.Contains($lf)) {
+        throw "Refusing to bake ${Label}: contains a quote, CR, or LF."
+    }
+}
+
+function ConvertTo-GoalBakedText {
+    <#
+    .SYNOPSIS
+    Escape percent signs so cmd.exe does not expand them inside a baked path.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)][string]$Value,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    Test-GoalBakedText -Value $Value -Label $Label
+    return $Value.Replace('%', '%%')
+}
+
+function Get-GoalBakedPrefixPart {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string[]]$Prefix)
+    if ($null -eq $Prefix -or $Prefix.Count -eq 0) { return '' }
+    $tokens = foreach ($arg in $Prefix) {
+        $baked = ConvertTo-GoalBakedText -Value $arg -Label 'prefix argument'
+        Format-GoalHookToken -Token $baked
+    }
+    return (($tokens -join ' ') + ' ')
+}
+
 function Get-GoalHookCommand {
     [CmdletBinding()]
     [OutputType([string])]
@@ -109,15 +202,10 @@ function Get-GoalHookCommand {
     # shrinking stdout capture races on Windows.
     $cmdPath = [IO.Path]::ChangeExtension($StopScript, '.cmd')
     if (Test-Path -LiteralPath $cmdPath) {
-        if ($cmdPath -match '\s') {
-            return '"' + $cmdPath + '"'
-        }
-        return $cmdPath
+        return (Format-GoalHookToken -Token $cmdPath)
     }
     $parts = @($Python.Exe) + @($Python.PrefixArgs) + @("-u", $StopScript)
-    return (($parts | ForEach-Object {
-                if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
-            }) -join " ")
+    return (($parts | ForEach-Object { Format-GoalHookToken -Token ([string]$_) }) -join " ")
 }
 
 function Write-GoalStopHookCmd {
@@ -127,44 +215,45 @@ function Write-GoalStopHookCmd {
         [Parameter(Mandatory = $true)][string]$StopScriptPy,
         [Parameter(Mandatory = $true)][string]$StopScriptCmd
     )
-    $pyExe = $Python.Exe
-    $prefix = @($Python.PrefixArgs)
-    $prefixPart = if ($prefix.Count -gt 0) {
-        (($prefix | ForEach-Object {
-                    if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
-                }) -join ' ') + ' '
-    }
-    else { '' }
-    # Classic bake: absolute interpreter + marketplace-parity CGP absolute/3.12/metachar gates.
+    $pyExe = ConvertTo-GoalBakedText -Value $Python.Exe -Label 'Python executable'
+    $stopPy = ConvertTo-GoalBakedText -Value $StopScriptPy -Label 'stop_hook.py'
+    $prefixPart = Get-GoalBakedPrefixPart -Prefix @($Python.PrefixArgs)
+    # Classic bake: absolute interpreter + marketplace-parity CGP absolute/3.11/metachar gates.
+    # Backticks keep $env:CURSOR_GOAL_PYTHON literal inside this expandable here-string.
     $content = @"
 @echo off
 setlocal EnableExtensions
 set PYTHONUNBUFFERED=1
-if not "%CURSOR_GOAL_PYTHON%"=="" goto :use_cgp
-"$pyExe" $prefixPart-u "$StopScriptPy"
+if defined CURSOR_GOAL_PYTHON goto :use_cgp
+"$pyExe" $prefixPart-u "$stopPy"
 exit /b %ERRORLEVEL%
 
 :use_cgp
-set "CGP=%CURSOR_GOAL_PYTHON:"=%"
-set "CGP_ABS="
-if "%CGP:~1,1%"==":" set "CGP_ABS=1"
-if "%CGP:~0,2%"=="\\" set "CGP_ABS=1"
-if not defined CGP_ABS (
-  echo [cursor-goal] CURSOR_GOAL_PYTHON must be an absolute path >&2
-  exit /b 1
-)
-echo %CGP%| findstr /R "[&|<>^]" >nul 2>&1
-if not errorlevel 1 (
-  echo [cursor-goal] CURSOR_GOAL_PYTHON contains unsafe cmd metacharacters >&2
-  exit /b 1
-)
-"%CGP%" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>&1
-if errorlevel 1 (
-  echo [cursor-goal] CURSOR_GOAL_PYTHON is not Python 3.12+ >&2
-  exit /b 1
-)
-"%CGP%" -u "$StopScriptPy"
-exit /b %ERRORLEVEL%
+setlocal DisableDelayedExpansion
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "`$p=`$env:CURSOR_GOAL_PYTHON; `$bad=@([char]34,'&','|','<','>','^','%%','!','(',')',';',[char]10,[char]13); if ([string]::IsNullOrWhiteSpace(`$p)) { exit 3 }; foreach (`$c in `$bad) { if (`$p.Contains([string]`$c)) { exit 3 } }; if (-not [IO.Path]::IsPathRooted(`$p)) { exit 4 }; if (-not (Test-Path -LiteralPath `$p -PathType Leaf)) { exit 5 }; exit 0"
+if errorlevel 5 goto :cgp_missing
+if errorlevel 4 goto :cgp_abs
+if errorlevel 3 goto :cgp_bad
+if errorlevel 1 goto :cgp_bad
+setlocal EnableDelayedExpansion
+set "CGP=!CURSOR_GOAL_PYTHON!"
+"!CGP!" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
+if errorlevel 1 goto :cgp_old
+"!CGP!" -u "$StopScriptPy"
+set "RC=!ERRORLEVEL!"
+exit /b !RC!
+:cgp_bad
+echo [cursor-goal] CURSOR_GOAL_PYTHON contains unsafe cmd metacharacters >&2
+exit /b 1
+:cgp_abs
+echo [cursor-goal] CURSOR_GOAL_PYTHON must be an absolute path >&2
+exit /b 1
+:cgp_missing
+echo [cursor-goal] CURSOR_GOAL_PYTHON does not exist >&2
+exit /b 1
+:cgp_old
+echo [cursor-goal] CURSOR_GOAL_PYTHON is not Python 3.11+ >&2
+exit /b 1
 "@
     Write-Utf8NoBomFile -Path $StopScriptCmd -Content $content
 }
@@ -176,45 +265,46 @@ function Write-GoalWakeLoopCmd {
         [Parameter(Mandatory = $true)][string]$RunGoalPy,
         [Parameter(Mandatory = $true)][string]$WakeLoopCmd
     )
-    $pyExe = $Python.Exe
-    $prefix = @($Python.PrefixArgs)
-    $prefixPart = if ($prefix.Count -gt 0) {
-        (($prefix | ForEach-Object {
-                    if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
-                }) -join ' ') + ' '
-    }
-    else { '' }
+    $pyExe = ConvertTo-GoalBakedText -Value $Python.Exe -Label 'Python executable'
+    $runPy = ConvertTo-GoalBakedText -Value $RunGoalPy -Label 'run_goal.py'
+    $prefixPart = Get-GoalBakedPrefixPart -Prefix @($Python.PrefixArgs)
+    # Backticks keep $env:CURSOR_GOAL_PYTHON literal inside this expandable here-string.
     $content = @"
 @echo off
 REM Classic Windows install: absolute interpreter baked by install-goal.ps1.
-REM Prefer CURSOR_GOAL_PYTHON when set (absolute 3.12+), else baked path.
+REM Prefer CURSOR_GOAL_PYTHON when set (absolute 3.11+), else baked path.
 setlocal EnableExtensions
 set PYTHONUNBUFFERED=1
-if not "%CURSOR_GOAL_PYTHON%"=="" goto :use_cgp
-"$pyExe" $prefixPart-u "$RunGoalPy" wake loop %*
+if defined CURSOR_GOAL_PYTHON goto :use_cgp
+"$pyExe" $prefixPart-u "$runPy" wake loop %*
 exit /b %ERRORLEVEL%
 
 :use_cgp
-set "CGP=%CURSOR_GOAL_PYTHON:"=%"
-set "CGP_ABS="
-if "%CGP:~1,1%"==":" set "CGP_ABS=1"
-if "%CGP:~0,2%"=="\\" set "CGP_ABS=1"
-if not defined CGP_ABS (
-  echo [cursor-goal] CURSOR_GOAL_PYTHON must be an absolute path >&2
-  exit /b 1
-)
-echo %CGP%| findstr /R "[&|<>^]" >nul 2>&1
-if not errorlevel 1 (
-  echo [cursor-goal] CURSOR_GOAL_PYTHON contains unsafe cmd metacharacters >&2
-  exit /b 1
-)
-"%CGP%" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>&1
-if errorlevel 1 (
-  echo [cursor-goal] CURSOR_GOAL_PYTHON is not Python 3.12+ >&2
-  exit /b 1
-)
-"%CGP%" -u "$RunGoalPy" wake loop %*
-exit /b %ERRORLEVEL%
+setlocal DisableDelayedExpansion
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "`$p=`$env:CURSOR_GOAL_PYTHON; `$bad=@([char]34,'&','|','<','>','^','%%','!','(',')',';',[char]10,[char]13); if ([string]::IsNullOrWhiteSpace(`$p)) { exit 3 }; foreach (`$c in `$bad) { if (`$p.Contains([string]`$c)) { exit 3 } }; if (-not [IO.Path]::IsPathRooted(`$p)) { exit 4 }; if (-not (Test-Path -LiteralPath `$p -PathType Leaf)) { exit 5 }; exit 0"
+if errorlevel 5 goto :cgp_missing
+if errorlevel 4 goto :cgp_abs
+if errorlevel 3 goto :cgp_bad
+if errorlevel 1 goto :cgp_bad
+setlocal EnableDelayedExpansion
+set "CGP=!CURSOR_GOAL_PYTHON!"
+"!CGP!" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
+if errorlevel 1 goto :cgp_old
+"!CGP!" -u "$RunGoalPy" wake loop %*
+set "RC=!ERRORLEVEL!"
+exit /b !RC!
+:cgp_bad
+echo [cursor-goal] CURSOR_GOAL_PYTHON contains unsafe cmd metacharacters >&2
+exit /b 1
+:cgp_abs
+echo [cursor-goal] CURSOR_GOAL_PYTHON must be an absolute path >&2
+exit /b 1
+:cgp_missing
+echo [cursor-goal] CURSOR_GOAL_PYTHON does not exist >&2
+exit /b 1
+:cgp_old
+echo [cursor-goal] CURSOR_GOAL_PYTHON is not Python 3.11+ >&2
+exit /b 1
 "@
     Write-Utf8NoBomFile -Path $WakeLoopCmd -Content $content
 }
@@ -280,7 +370,7 @@ function Invoke-GoalHooksConfigMerge {
     )
     # Prefer install-dir private temp over shared %TEMP% (local TOCTOU class).
     $tmpDir = Join-Path $InstallDir "scripts\.tmp"
-    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+    New-GoalDirectory -Path $tmpDir | Out-Null
     $tmpPy = Join-Path $tmpDir ("cg-hooks-" + [guid]::NewGuid().ToString('N') + ".py")
     # Single-quoted here-string: no PowerShell expansion of Python source.
     $script = @'
@@ -312,7 +402,7 @@ print("merged")
         return [int]$LASTEXITCODE
     }
     finally {
-        Remove-Item -Force $tmpPy -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -332,7 +422,7 @@ function Protect-GoalDataDirAcl {
         [Parameter(Mandatory = $true)][string]$TmpDir,
         [Parameter(Mandatory = $true)][string]$DataDir
     )
-    New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
+    New-GoalDirectory -Path $TmpDir | Out-Null
     $tmpPy = Join-Path $TmpDir ("cg-acl-" + [guid]::NewGuid().ToString('N') + ".py")
     $script = @'
 import sys
@@ -372,7 +462,7 @@ print("hardened")
         return 1
     }
     finally {
-        Remove-Item -Force $tmpPy -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -392,7 +482,7 @@ function Invoke-GoalInstallBackup {
         [Parameter(Mandatory = $true)][string]$TmpDir,
         [string]$StdoutPath = ""
     )
-    New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
+    New-GoalDirectory -Path $TmpDir | Out-Null
     $tmpPy = Join-Path $TmpDir ("cg-bak-" + [guid]::NewGuid().ToString('N') + ".py")
     $script = @'
 import sys
@@ -433,7 +523,21 @@ raise SystemExit(main(argv))
         }
     }
     finally {
-        Remove-Item -Force $tmpPy -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Clear-GoalInstallTemp {
+    <#
+    .SYNOPSIS
+    Remove installer helper files left under the skill scripts\.tmp directory.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$InstallDir)
+    $tmpDir = Join-Path $InstallDir "scripts\.tmp"
+    if (-not (Test-Path -LiteralPath $tmpDir)) { return }
+    Get-ChildItem -LiteralPath $tmpDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -451,7 +555,7 @@ function Invoke-GoalInstall {
         if (-not $scriptDir) {
             $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
         }
-        $RepoRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
+        $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir "..")).Path
     }
 
     $installDir = Join-Path $HomeDir ".cursor\skills\cursor-goal"
@@ -470,7 +574,7 @@ function Invoke-GoalInstall {
         $Python = Find-GoalPython
     }
     if (-not $Python) {
-        Write-GoalErr "Python 3.12+ is required (py -3, python, or python3)."
+        Write-GoalErr "Python 3.11+ is required (py -3, python, or python3)."
         Write-GoalErr "Install from https://www.python.org/downloads/ then re-run."
         return 1
     }
@@ -482,31 +586,32 @@ function Invoke-GoalInstall {
     $sourceEvaluator = Join-Path $RepoRoot ".cursor\agents\goal-evaluator.md"
     $sourceAuditor = Join-Path $RepoRoot ".cursor\agents\goal-auditor.md"
 
-    if (-not (Test-Path (Join-Path $sourcePkg "__init__.py"))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $sourcePkg "__init__.py"))) {
         Write-GoalErr "Package not found: $sourcePkg"
         Write-GoalErr "Run from a full cursor-goal clone or release tarball (not a lone download of this script)."
         return 1
     }
-    if (-not (Test-Path (Join-Path $sourceSkill "SKILL.md"))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $sourceSkill "SKILL.md"))) {
         Write-GoalErr "SKILL.md not found under $sourceSkill"
         return 1
     }
-    if (-not (Test-Path $sourceAgent)) {
+    if (-not (Test-Path -LiteralPath $sourceAgent)) {
         Write-GoalErr "Required agent not found: $sourceAgent"
         return 1
     }
-    if (-not (Test-Path $sourceEvaluator)) {
+    if (-not (Test-Path -LiteralPath $sourceEvaluator)) {
         Write-GoalErr "Required agent not found: $sourceEvaluator"
         return 1
     }
-    if (-not (Test-Path $sourceAuditor)) {
+    if (-not (Test-Path -LiteralPath $sourceAuditor)) {
         Write-GoalErr "Required agent not found: $sourceAuditor"
         return 1
     }
 
-    New-Item -ItemType Directory -Force -Path (Join-Path $installDir "scripts") | Out-Null
-    New-Item -ItemType Directory -Force -Path $agentsDir | Out-Null
-    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+    try {
+    New-GoalDirectory -Path (Join-Path $installDir "scripts") | Out-Null
+    New-GoalDirectory -Path $agentsDir | Out-Null
+    New-GoalDirectory -Path $dataDir | Out-Null
 
     # Fail early: harden data-dir ACL before mutating the skill tree (no rollback).
     $aclTmp = Join-Path $installDir "scripts\.tmp"
@@ -519,9 +624,9 @@ function Invoke-GoalInstall {
     $targetPkg = Join-Path $installDir "cursor_goal"
     $packageRoot = Join-Path $RepoRoot "src"
     $backupTmp = Join-Path $installDir "scripts\.tmp"
-    New-Item -ItemType Directory -Force -Path $backupTmp | Out-Null
+    New-GoalDirectory -Path $backupTmp | Out-Null
     $backupRoot = Join-Path $HomeDir ".cursor-goal\backups"
-    New-Item -ItemType Directory -Force -Path $backupRoot | Out-Null
+    New-GoalDirectory -Path $backupRoot | Out-Null
     $manifestPath = Join-Path $backupRoot ".last-install-manifest.json"
     $bakCode = Invoke-GoalInstallBackup -Python $Python -PackageRoot $packageRoot -HomeDir $HomeDir -Action "backup-before" -Manifest $manifestPath -TmpDir $backupTmp -StdoutPath $manifestPath
     if ($bakCode -ne 0) {
@@ -530,15 +635,15 @@ function Invoke-GoalInstall {
     }
     Write-GoalInfo "Wrote install backup manifest $manifestPath"
 
-    if (Test-Path $targetPkg) { Remove-Item -Recurse -Force $targetPkg }
-    Copy-Item -Recurse $sourcePkg $targetPkg
-    Get-ChildItem -Path $targetPkg -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    Copy-Item (Join-Path $sourceSkill "SKILL.md") (Join-Path $installDir "SKILL.md") -Force
-    Copy-Item (Join-Path $sourceSkill "scripts\stop_hook.py") (Join-Path $installDir "scripts\stop_hook.py") -Force
-    Copy-Item (Join-Path $sourceSkill "scripts\run_goal.py") (Join-Path $installDir "scripts\run_goal.py") -Force
-    if (Test-Path (Join-Path $sourceSkill "scripts\wake_loop.sh")) {
-        Copy-Item (Join-Path $sourceSkill "scripts\wake_loop.sh") (Join-Path $installDir "scripts\wake_loop.sh") -Force
+    if (Test-Path -LiteralPath $targetPkg) { Remove-Item -LiteralPath $targetPkg -Recurse -Force }
+    Copy-Item -LiteralPath $sourcePkg -Destination $targetPkg -Recurse
+    Get-ChildItem -LiteralPath $targetPkg -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    Copy-Item -LiteralPath (Join-Path $sourceSkill "SKILL.md") -Destination (Join-Path $installDir "SKILL.md") -Force
+    Copy-Item -LiteralPath (Join-Path $sourceSkill "scripts\stop_hook.py") -Destination (Join-Path $installDir "scripts\stop_hook.py") -Force
+    Copy-Item -LiteralPath (Join-Path $sourceSkill "scripts\run_goal.py") -Destination (Join-Path $installDir "scripts\run_goal.py") -Force
+    if (Test-Path -LiteralPath (Join-Path $sourceSkill "scripts\wake_loop.sh")) {
+        Copy-Item -LiteralPath (Join-Path $sourceSkill "scripts\wake_loop.sh") -Destination (Join-Path $installDir "scripts\wake_loop.sh") -Force
     }
 
     $stopScript = Join-Path $installDir "scripts\stop_hook.py"
@@ -550,8 +655,9 @@ function Invoke-GoalInstall {
     $hookCommand = Get-GoalHookCommand -Python $Python -StopScript $stopScript
 
     $tmpDir = Join-Path $installDir "scripts\.tmp"
-    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+    New-GoalDirectory -Path $tmpDir | Out-Null
     $tmpVer = Join-Path $tmpDir ("cg-ver-" + [guid]::NewGuid().ToString('N') + ".py")
+    $versionCode = 1
     $versionScript = @'
 import sys
 from pathlib import Path
@@ -569,33 +675,38 @@ print(__version__)
         $ErrorActionPreference = 'Continue'
         try {
             $null = & $Python.Exe @($Python.PrefixArgs) $tmpVer $installDir 2>&1
+            $versionCode = $LASTEXITCODE
         }
         finally {
             $ErrorActionPreference = $prevEap
         }
     }
     finally {
-        Remove-Item -Force $tmpVer -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmpVer -Force -ErrorAction SilentlyContinue
+    }
+    if ($versionCode -ne 0) {
+        Write-GoalErr ("Failed to write VERSION (exit {0})." -f $versionCode)
+        return 1
     }
 
     @(
         "goal-manage.sh", "goal-stop.sh", "goal-eval.sh", "goal-parse.sh"
     ) | ForEach-Object {
         $legacy = Join-Path $installDir $_
-        if (Test-Path $legacy) { Remove-Item -Force $legacy }
+        if (Test-Path -LiteralPath $legacy) { Remove-Item -LiteralPath $legacy -Force }
     }
 
     $destKeeper = Join-Path $agentsDir "goalKeeper.md"
     $destEvaluator = Join-Path $agentsDir "goal-evaluator.md"
     $destAuditor = Join-Path $agentsDir "goal-auditor.md"
-    Copy-Item $sourceAgent $destKeeper -Force
+    Copy-Item -LiteralPath $sourceAgent -Destination $destKeeper -Force
     Write-GoalInfo "Installed: $destKeeper"
-    Copy-Item $sourceEvaluator $destEvaluator -Force
+    Copy-Item -LiteralPath $sourceEvaluator -Destination $destEvaluator -Force
     Write-GoalInfo "Installed: $destEvaluator"
-    Copy-Item $sourceAuditor $destAuditor -Force
+    Copy-Item -LiteralPath $sourceAuditor -Destination $destAuditor -Force
     Write-GoalInfo "Installed: $destAuditor"
 
-    New-Item -ItemType Directory -Force -Path (Join-Path $HomeDir ".cursor") | Out-Null
+    New-GoalDirectory -Path (Join-Path $HomeDir ".cursor") | Out-Null
 
     $mergeCode = Invoke-GoalHooksConfigMerge -Python $Python -InstallDir $installDir -HooksFile $hooksFile -HookCommand $hookCommand
     if ($mergeCode -ne 0) {
@@ -634,7 +745,7 @@ print(__version__)
         # real profile cannot fail a fixture install.
         $env:HOME = $HomeDir
         $env:USERPROFILE = $HomeDir
-        & $Python.Exe -u (Join-Path $installDir "scripts\run_goal.py") manage doctor 2>&1 |
+        & $Python.Exe @($Python.PrefixArgs) -u (Join-Path $installDir "scripts\run_goal.py") manage doctor 2>&1 |
             ForEach-Object { Write-Host $_ }
     }
     finally {
@@ -685,6 +796,10 @@ print(__version__)
     Write-GoalInfo "Shared machine tip: keep default deny-shell, or set CURSOR_GOAL_DENY_SHELL=1."
     Write-Host ""
     return 0
+    }
+    finally {
+        Clear-GoalInstallTemp -InstallDir $installDir
+    }
 }
 
 # Direct-invocation guard: skip when dot-sourced by Pester/tests.
@@ -695,7 +810,10 @@ if (-not $script:IsDotSourced) {
         $installCode = Invoke-GoalInstall
     }
     finally {
-        Wait-GoalInstallExit
+        # Skip inside the wrapper so Pester can still call Wait-GoalInstallExit directly.
+        if (Test-GoalInstallShouldHold) {
+            Wait-GoalInstallExit
+        }
     }
     exit $installCode
 }

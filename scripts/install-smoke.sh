@@ -4,6 +4,9 @@
 # Intended for CI (ubuntu) and local verification.
 
 set -euo pipefail
+CDPATH=''
+# The installer holds a console open for 10s unless this is set.
+export CURSOR_GOAL_NO_HOLD=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -50,9 +53,9 @@ test -f "$HOME/.cursor/agents/goal-evaluator.md"
 test -f "$HOME/.cursor/agents/goal-auditor.md"
 test -f "$HOME/.cursor/hooks.json"
 
-grep -q "goalKeeper\|Autonomous\|goal" "$HOME/.cursor/agents/goalKeeper.md"
-grep -q "goal-evaluator\|evaluator\|readonly" "$HOME/.cursor/agents/goal-evaluator.md"
-grep -q "goal-auditor\|remaining-work\|CLEAR" "$HOME/.cursor/agents/goal-auditor.md"
+grep -Eq "goalKeeper|Autonomous|goal" "$HOME/.cursor/agents/goalKeeper.md"
+grep -Eq "goal-evaluator|evaluator|readonly" "$HOME/.cursor/agents/goal-evaluator.md"
+grep -Eq "goal-auditor|remaining-work|CLEAR" "$HOME/.cursor/agents/goal-auditor.md"
 
 # Use the absolute interpreter baked into hooks.json (same as installer-selected).
 HOOK_CMD="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["hooks"]["stop"][0]["command"])' "$HOME/.cursor/hooks.json" 2>/dev/null || true)"
@@ -99,7 +102,7 @@ echo "[install-smoke] VERSION=$VERSION"
 
 RUN_GOAL="$HOME/.cursor/skills/cursor-goal/scripts/run_goal.py"
 echo "[install-smoke] Running manage status..."
-"$SMOKE_PY" -u "$RUN_GOAL" manage status | grep -q "No active goal"
+"$SMOKE_PY" -u "$RUN_GOAL" manage status | grep -Eq "No active goal"
 
 echo "[install-smoke] Running manage doctor..."
 "$SMOKE_PY" -u "$RUN_GOAL" manage doctor
@@ -121,6 +124,20 @@ if ls -d "$HOME/.cursor/skills"/goal.bak.* >/dev/null 2>&1; then
   exit 1
 fi
 test -d "$HOME/.cursor-goal/backups"
+
+HOOK_DATA="${TMP_HOME}/hook-data"
+mkdir -p "${HOOK_DATA}"
+export CURSOR_GOAL_DATA="${HOOK_DATA}"
+unset CURSOR_GOAL_PYTHON || true
+echo "[install-smoke] Invoking stop hook against ${CURSOR_GOAL_DATA}"
+hook_out="${TMP_HOME}/stop-hook-stdout.txt"
+hook_err="${TMP_HOME}/stop-hook-stderr.txt"
+if ! printf '%s' '{"status":"completed","loop_count":0}' | bash -c "${HOOK_CMD}" >"${hook_out}" 2>"${hook_err}"; then
+  echo "[install-smoke] installed stop hook failed" >&2
+  cat "${hook_err}" >&2 || true
+  exit 1
+fi
+unset CURSOR_GOAL_DATA
 
 echo "[install-smoke] Uninstalling..."
 bash "${REPO_ROOT}/scripts/uninstall-goal.sh" --purge-data

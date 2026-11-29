@@ -5,13 +5,43 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import TextIO
 
-from cursor_goal.native_path import native_path
+from cursor_goal.native_path import native_path, path_str_is_absolute
 
 _CONFIGURED = False
 _LOG_FILE_HANDLE: TextIO | None = None
+_CONFIG_LOCK = threading.Lock()
+_MAX_LOG_BYTES = 1_000_000
+
+
+class _SingleLineFilter(logging.Filter):
+    """Strip CR/LF so untrusted fields cannot forge extra log lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = record.msg.replace("\r", "\\r").replace("\n", "\\n")
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                (
+                    arg.replace("\r", "\\r").replace("\n", "\\n")
+                    if isinstance(arg, str)
+                    else arg
+                )
+                for arg in record.args
+            )
+        elif isinstance(record.args, dict):
+            record.args = {
+                key: (
+                    value.replace("\r", "\\r").replace("\n", "\\n")
+                    if isinstance(value, str)
+                    else value
+                )
+                for key, value in record.args.items()
+            }
+        return True
 
 
 def _resolve_level(name: str) -> int:
@@ -69,9 +99,8 @@ def _open_log_file() -> TextIO | None:
                 return None
             path = _default_log_path()
         else:
-            expanded = Path(raw).expanduser()
-            # Match CURSOR_GOAL_DATA: custom paths must be absolute.
-            if not expanded.is_absolute():
+            expanded = native_path(raw)
+            if not path_str_is_absolute(str(expanded)):
                 sys.stderr.write(
                     "[cursor_goal] CURSOR_GOAL_LOG_FILE must be an absolute "
                     f"path (got {raw!r}); durable file logging disabled\n"
@@ -87,9 +116,16 @@ def _open_log_file() -> TextIO | None:
                 return None
             path = expanded
         path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if path.is_file() and path.stat().st_size > _MAX_LOG_BYTES:
+                path.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags | nofollow, 0o600)
         # Keep handle open for the process lifetime (logger owns it).
-        # pylint: disable-next=consider-using-with
-        handle = open(path, "a", encoding="utf-8")
+        handle = os.fdopen(fd, "a", encoding="utf-8")
         _maybe_chmod_log_file(path)
         return handle
     except OSError as exc:
@@ -104,12 +140,17 @@ def _open_log_file() -> TextIO | None:
 
 def _configure_root() -> None:
     """Configure the parent ``cursor_goal`` logger once; children propagate."""
-    # Module-level idempotent-init guard + owned file handle; a class
-    # singleton would just move the same mutable state one level up.
-    global _CONFIGURED, _LOG_FILE_HANDLE  # pylint: disable=global-statement
-    if _CONFIGURED:
-        return
+    # Assignment of these module globals happens in _configure_root_locked.
+    # A class singleton would just move the same mutable state one level up.
+    with _CONFIG_LOCK:
+        if _CONFIGURED:
+            return
+        _configure_root_locked()
 
+
+def _configure_root_locked() -> None:
+    """Attach handlers. Caller holds ``_CONFIG_LOCK``."""
+    global _CONFIGURED, _LOG_FILE_HANDLE  # pylint: disable=global-statement
     root = logging.getLogger("cursor_goal")
     raw_level = os.environ.get("CURSOR_GOAL_LOG", "").strip()
     if raw_level:
@@ -124,10 +165,12 @@ def _configure_root() -> None:
     formatter = logging.Formatter(
         "[%(name)s] %(levelname)s: %(message)s [pid=%(process)d]"
     )
+    line_filter = _SingleLineFilter()
 
     if not any(isinstance(h, logging.StreamHandler) for h in root.handlers):
         stderr_handler = logging.StreamHandler(sys.stderr)
         stderr_handler.setFormatter(formatter)
+        stderr_handler.addFilter(line_filter)
         root.addHandler(stderr_handler)
 
     if _LOG_FILE_HANDLE is None:
@@ -135,6 +178,7 @@ def _configure_root() -> None:
         if _LOG_FILE_HANDLE is not None:
             file_handler = logging.StreamHandler(_LOG_FILE_HANDLE)
             file_handler.setFormatter(formatter)
+            file_handler.addFilter(line_filter)
             root.addHandler(file_handler)
 
     root.propagate = False

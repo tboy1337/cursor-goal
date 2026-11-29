@@ -9,6 +9,7 @@
 # On native Windows Cursor, use install-goal.ps1 instead (this script refuses Git Bash).
 
 set -euo pipefail
+CDPATH=''
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -24,14 +25,28 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BACKUP_MANIFEST=""
 
-log_info()  { echo -e "${GREEN}[install-goal]${NC} $1"; }
-log_warn()  { echo -e "${YELLOW}[install-goal]${NC} $1"; }
-log_error() { echo -e "${RED}[install-goal]${NC} $1" >&2; }
-log_step()  { echo -e "${BLUE}==>${NC} $1"; }
+log_info()  { printf '%b\n' "${GREEN}[install-goal]${NC} $1"; }
+log_warn()  { printf '%b\n' "${YELLOW}[install-goal]${NC} $1"; }
+log_error() { printf '%b\n' "${RED}[install-goal]${NC} $1" >&2; }
+log_step()  { printf '%b\n' "${BLUE}==>${NC} $1"; }
 
 INSTALL_HOLD_SECONDS=10
 
+install_should_hold() {
+  if [ "${CI:-}" = "true" ] || [ "${CURSOR_GOAL_NO_HOLD:-}" = "1" ]; then
+    return 1
+  fi
+  # Non-interactive when stdin is not a terminal (double-click / CI / pipes).
+  if [ ! -t 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
 hold_before_exit() {
+  if ! install_should_hold; then
+    return 0
+  fi
   log_info "Waiting ${INSTALL_HOLD_SECONDS} seconds before exit so this window stays readable."
   sleep "${INSTALL_HOLD_SECONDS}"
 }
@@ -52,7 +67,7 @@ refuse_non_native_windows_install() {
       exit 1
       ;;
   esac
-  if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
+  if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -Eqi microsoft /proc/version 2>/dev/null; then
     case "${HOME}" in
       /mnt/[a-zA-Z]/*)
         log_error "WSL install targeting a Windows-mounted home ($HOME) is not supported."
@@ -63,12 +78,12 @@ refuse_non_native_windows_install() {
   fi
 }
 
-# Resolve a Python 3.12+ interpreter to an absolute sys.executable path.
+# Resolve a Python 3.11+ interpreter to an absolute sys.executable path.
 detect_python() {
   local cand abs
   for cand in python3 python; do
     if command -v "$cand" >/dev/null 2>&1; then
-      if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+      if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
         abs="$("$cand" -c 'import sys; print(sys.executable)')"
         if [ -n "$abs" ] && [ -x "$abs" ]; then
           echo "$abs"
@@ -96,7 +111,7 @@ PY
 check_dependencies() {
   log_step "Checking dependencies..."
   if ! PYTHON_BIN="$(detect_python)"; then
-    log_error "Python 3.12+ is required (python3 or python)."
+    log_error "Python 3.11+ is required (python3 or python)."
     log_error "Install Python from https://www.python.org/downloads/ then re-run."
     exit 1
   fi
@@ -236,7 +251,7 @@ print_summary() {
   echo "Running manage doctor..."
   if ! "$PYTHON_BIN" -u "$INSTALL_DIR/scripts/run_goal.py" manage doctor; then
     echo ""
-    echo -e "${RED}manage doctor FAILED — install files were written, but the harness is not healthy.${NC}"
+    printf '%b\n' "${RED}manage doctor FAILED — install files were written, but the harness is not healthy.${NC}"
     echo "Doctor failure does not roll back (unlike a hook-merge failure). Fix the FAIL lines above, then re-run doctor or uninstall and retry:"
     echo "  $(shell_quote "$PYTHON_BIN") -u $(shell_quote "$INSTALL_DIR/scripts/run_goal.py") manage doctor"
     echo "  $(shell_quote "$SCRIPT_DIR/uninstall-goal.sh")"
@@ -247,9 +262,9 @@ print_summary() {
     exit 1
   fi
   echo ""
-  echo -e "${GREEN}============================================${NC}"
-  echo -e "${GREEN} /cursor-goal harness - Installed!           ${NC}"
-  echo -e "${GREEN}============================================${NC}"
+  printf '%b\n' "${GREEN}============================================${NC}"
+  printf '%b\n' "${GREEN} /cursor-goal harness - Installed!           ${NC}"
+  printf '%b\n' "${GREEN}============================================${NC}"
   echo ""
   echo "Components:"
   echo "  goalKeeper.md       $AGENTS_DIR/goalKeeper.md"
@@ -280,10 +295,10 @@ print_summary() {
 
 main() {
   echo ""
-  echo -e "${BLUE}================================${NC}"
-  echo -e "${BLUE} Installing /cursor-goal skill  ${NC}"
-  echo -e "${BLUE} Python harness for Cursor      ${NC}"
-  echo -e "${BLUE}================================${NC}"
+  printf '%b\n' "${BLUE}================================${NC}"
+  printf '%b\n' "${BLUE} Installing /cursor-goal skill  ${NC}"
+  printf '%b\n' "${BLUE} Python harness for Cursor      ${NC}"
+  printf '%b\n' "${BLUE}================================${NC}"
   echo ""
 
   refuse_non_native_windows_install

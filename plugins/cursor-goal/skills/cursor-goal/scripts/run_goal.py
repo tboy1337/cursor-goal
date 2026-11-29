@@ -19,8 +19,7 @@ def _ensure_package_path() -> None:
 
 _ensure_package_path()
 
-from cursor_goal.cli import main  # noqa: E402
-
+from cursor_goal.cli import main  # noqa: E402  # pylint: disable=wrong-import-position
 
 if __name__ == "__main__":
     raise SystemExit(main())

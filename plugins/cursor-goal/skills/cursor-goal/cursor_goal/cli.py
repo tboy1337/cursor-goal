@@ -16,11 +16,52 @@ from cursor_goal.wake import cmd_wake
 logger = get_logger("cursor_goal.cli")
 
 
+def _cli_args(argv: list[str] | None) -> list[str]:
+    """Return explicit argv, or the process arguments after the program name."""
+    if argv is None:
+        return list(sys.argv[1:])
+    return list(argv)
+
+
+def _help_exit(args: list[str]) -> int | None:
+    """Print help for an empty or help argv. Return None when *args* is a command."""
+    if args and args[0] not in {"-h", "--help", "help"}:
+        return None
+    _print_help()
+    if args and args[0] in {"-h", "--help", "help"}:
+        return 0
+    return 1
+
+
+def _fail_open_stop(exc: BaseException) -> int:
+    """Last-resort stop-hook response. Never raises."""
+    logger.error("Unhandled stop error (fail-open): %s", exc, exc_info=True)
+    try:
+        return int(emit_empty())
+    except Exception as emit_exc:  # noqa: BLE001 — last resort
+        logger.error("Stop emit_empty failed: %s", emit_exc)
+        try:
+            sys.stdout.write("{}\n")
+            sys.stdout.flush()
+        except OSError:
+            pass
+        return 0
+
+
+def _unhandled_cli_error(command: str, exc: BaseException) -> int:
+    """Map an unexpected command error to a process exit code."""
+    if command == "stop":
+        return _fail_open_stop(exc)
+    logger.error("Unhandled error in %s: %s", command, exc, exc_info=True)
+    print(f"[cursor-goal] Error: {exc}", file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    if not args or args[0] in {"-h", "--help", "help"}:
-        _print_help()
-        return 0 if args and args[0] in {"-h", "--help", "help"} else 1
+    args = _cli_args(argv)
+    helped = _help_exit(args)
+    if helped is not None:
+        return helped
 
     if args[0] in {"-V", "--version", "version"}:
         print(f"cursor-goal {__version__}")
@@ -48,21 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         print("[cursor-goal] Interrupted.", file=sys.stderr)
         return 130
     except Exception as exc:  # noqa: BLE001 — agent-facing CLI; stop fail-opens
-        if command == "stop":
-            logger.error("Unhandled stop error (fail-open): %s", exc, exc_info=True)
-            try:
-                return int(emit_empty())
-            except Exception as emit_exc:  # noqa: BLE001 — last resort
-                logger.error("Stop emit_empty failed: %s", emit_exc)
-                try:
-                    sys.stdout.write("{}\n")
-                    sys.stdout.flush()
-                except OSError:
-                    pass
-                return 0
-        logger.error("Unhandled error in %s: %s", command, exc, exc_info=True)
-        print(f"[cursor-goal] Error: {exc}", file=sys.stderr)
-        return 1
+        return _unhandled_cli_error(command, exc)
 
 
 def _print_help() -> None:

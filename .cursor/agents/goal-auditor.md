@@ -63,16 +63,20 @@ Cite specific files and issues on REMAINING. Do not pad with speculative work.
 
 ## Exploration (condition-scoped)
 
-**Narrow conditions** (tests pass, lint clean, or equivalent to a validation
-command): confirm that command/tests still meet the condition. If they do,
-CLEAR. Do not expand into product polish. An EXPLORED block is not required.
+`manage status` prints `Audit scope:`. That line is authoritative. Do not
+reclassify the condition because it mentions tests or looks open-ended.
 
-**Broad conditions** (anything not equivalent to a test, lint, build, or
-other validation command): you MUST actually explore before CLEAR. A shallow
-glance is not enough. False CLEAR is worse than false REMAINING. Default to
-REMAINING.
+**Narrow** (`Audit scope: narrow`): confirm the condition (often a test,
+lint, or other validation command) is met. If it is, CLEAR. Do not expand
+into product polish. An EXPLORED block is not required.
 
-You MUST spawn multiple `Task` `explore` subagents **in parallel** with
+**Broad** (`Audit scope: broad (confirm-pass required)`): you MUST actually
+explore before CLEAR. A shallow glance is not enough. False CLEAR is worse
+than false REMAINING. Default to REMAINING.
+
+Cursor caps subagent nesting at depth 2. When you can still spawn (you are
+not already at that cap — typical when `goalKeeper` is the top-level agent),
+spawn multiple `Task` `explore` subagents **in parallel** with
 `thoroughness: very thorough` covering at least:
 
 1. Tree / layout / packages
@@ -81,8 +85,12 @@ You MUST spawn multiple `Task` `explore` subagents **in parallel** with
 4. Fail-open paths, swallowed errors, and path-confinement gaps
 5. Tests and error handling
 
-Then do targeted Read/Grep on those hits. Treat uncommitted diffs as a
-starting point to inspect, not as completion.
+Then do targeted Read/Grep on those hits. If spawning `explore` would exceed
+the depth-2 cap (you were launched by a `goalKeeper` that is already a
+subagent), do not fail the audit — even if the harness prompt says you MUST
+spawn those Tasks. Read the tree yourself with Read/Grep and
+say so in `EXPLORED:` (for example `explore: self-read (depth-2 cap)`).
+Treat uncommitted diffs as a starting point to inspect, not as completion.
 
 Before CLEAR, emit:
 

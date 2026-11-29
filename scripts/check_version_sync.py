@@ -20,13 +20,14 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any, TypeVar
 
 LOG = logging.getLogger("check_version_sync")
 
 _TAGGED_CLONE_PIN = re.compile(r"git clone --branch v(\d+\.\d+\.\d+)")
-_PYPROJECT_VERSION = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
 _SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 
 DECISION_RELEASE = "release"
@@ -35,12 +36,32 @@ DECISION_SKIP_EXISTS = "skip_exists"
 MAIN_REF = "refs/heads/main"
 
 
+def _string_version(value: object) -> str | None:
+    """Return *value* when it is a non-empty version string."""
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _version_from_toml(data: Mapping[str, Any]) -> str | None:
+    """Prefer ``[project].version``; accept a bare ``version`` key for probes."""
+    project = data.get("project")
+    if isinstance(project, Mapping):
+        found = _string_version(project.get("version"))
+        if found is not None:
+            return found
+    return _string_version(data.get("version"))
+
+
 def parse_pyproject_version_text(text: str) -> str:
-    """Return the ``[project].version`` string from pyproject.toml contents."""
-    match = _PYPROJECT_VERSION.search(text)
-    if match is None:
+    """Return the version string from pyproject.toml contents."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError("Could not parse version from pyproject.toml") from exc
+    version = _version_from_toml(data)
+    if version is None:
         raise ValueError("Could not parse version from pyproject.toml")
-    version = match.group(1)
     LOG.debug("parsed pyproject version %s", version)
     return version
 
@@ -136,7 +157,7 @@ def _read_tagged_clone_pin(path: Path, *, label: str) -> str | None:
     if not path.is_file():
         return None
     text = path.read_text(encoding="utf-8")
-    matches = _TAGGED_CLONE_PIN.findall(text)
+    matches = [str(item) for item in _TAGGED_CLONE_PIN.findall(text)]
     if not matches:
         return None
     unique = set(matches)
@@ -229,6 +250,65 @@ def _read_release_md_versions(root: Path) -> tuple[str, str] | None:
     return match.group(1), match.group(2)
 
 
+_VersionT = TypeVar("_VersionT")
+
+
+def _read_optional_version(
+    root: Path,
+    reader: Callable[[Path], _VersionT],
+    errors: list[str],
+) -> _VersionT | None:
+    """Return a version pin, recording reader failures as sync errors."""
+    try:
+        return reader(root)
+    except ValueError as exc:
+        errors.append(str(exc))
+        return None
+
+
+def _note_pin_mismatch(
+    errors: list[str], value: str | None, proj: str, message: str
+) -> None:
+    """Append *message* when *value* is present and differs from *proj*."""
+    if value is not None and value != proj:
+        errors.append(message)
+
+
+def _note_release_md(
+    errors: list[str],
+    release_pair: tuple[str, str] | None,
+    proj: str,
+) -> None:
+    """Compare docs/release.md package and tag prose to *proj*."""
+    if release_pair is None:
+        return
+    release_pkg, release_tag = release_pair
+    if release_pkg != proj:
+        errors.append(f"release.md package prose={release_pkg} != package {proj}")
+    if release_tag != proj:
+        errors.append(f"release.md tag prose=v{release_tag} != package {proj}")
+
+
+def _version_ok_suffix(
+    pins: list[tuple[str | None, str]],
+    release_pair: tuple[str, str] | None,
+) -> str:
+    """Format the parenthetical pin list printed on a successful sync check."""
+    extras = [text for value, text in pins if value is not None]
+    if release_pair is not None:
+        extras.append(f"release.md=v{release_pair[1]}")
+    if not extras:
+        return ""
+    return f" ({', '.join(extras)})"
+
+
+def _print_version_errors(errors: list[str]) -> None:
+    """Print a version-mismatch report to stderr."""
+    print("version mismatch:", file=sys.stderr)
+    for item in errors:
+        print(f"  - {item}", file=sys.stderr)
+
+
 def _cmd_check_sync() -> int:
     root = Path(__file__).resolve().parents[1]
     errors: list[str] = []
@@ -242,78 +322,37 @@ def _cmd_check_sync() -> int:
     if proj != init:
         errors.append(f"pyproject={proj} init={init}")
 
-    try:
-        docs = _read_docs_pin(root)
-    except ValueError as exc:
-        errors.append(str(exc))
-        docs = None
-    if docs is not None and docs != proj:
-        errors.append(f"docs pin v{docs} != package {proj}")
-
-    try:
-        plugin = _read_plugin_version(root)
-    except ValueError as exc:
-        errors.append(str(exc))
-        plugin = None
-    if plugin is not None and plugin != proj:
-        errors.append(f"plugin.json={plugin} != package {proj}")
-
-    try:
-        market = _read_marketplace_version(root)
-    except ValueError as exc:
-        errors.append(str(exc))
-        market = None
-    if market is not None and market != proj:
-        errors.append(f"marketplace={market} != package {proj}")
-
-    try:
-        market_meta = _read_marketplace_metadata_version(root)
-    except ValueError as exc:
-        errors.append(str(exc))
-        market_meta = None
-    if market_meta is not None and market_meta != proj:
-        errors.append(f"marketplace.metadata={market_meta} != package {proj}")
-
-    try:
-        skill_ver = _read_skill_version_file(root)
-    except ValueError as exc:
-        errors.append(str(exc))
-        skill_ver = None
-    if skill_ver is not None and skill_ver != proj:
-        errors.append(f"plugins/.../VERSION={skill_ver} != package {proj}")
-
-    try:
-        release_pair = _read_release_md_versions(root)
-    except ValueError as exc:
-        errors.append(str(exc))
-        release_pair = None
-    if release_pair is not None:
-        release_pkg, release_tag = release_pair
-        if release_pkg != proj:
-            errors.append(f"release.md package prose={release_pkg} != package {proj}")
-        if release_tag != proj:
-            errors.append(f"release.md tag prose=v{release_tag} != package {proj}")
-
+    docs = _read_optional_version(root, _read_docs_pin, errors)
+    _note_pin_mismatch(errors, docs, proj, f"docs pin v{docs} != package {proj}")
+    plugin = _read_optional_version(root, _read_plugin_version, errors)
+    _note_pin_mismatch(errors, plugin, proj, f"plugin.json={plugin} != package {proj}")
+    market = _read_optional_version(root, _read_marketplace_version, errors)
+    _note_pin_mismatch(errors, market, proj, f"marketplace={market} != package {proj}")
+    market_meta = _read_optional_version(
+        root, _read_marketplace_metadata_version, errors
+    )
+    meta_msg = f"marketplace.metadata={market_meta} != package {proj}"
+    _note_pin_mismatch(errors, market_meta, proj, meta_msg)
+    skill_ver = _read_optional_version(root, _read_skill_version_file, errors)
+    _note_pin_mismatch(
+        errors, skill_ver, proj, f"plugins/.../VERSION={skill_ver} != package {proj}"
+    )
+    release_pair = _read_optional_version(root, _read_release_md_versions, errors)
+    _note_release_md(errors, release_pair, proj)
     if errors:
-        print("version mismatch:", file=sys.stderr)
-        for item in errors:
-            print(f"  - {item}", file=sys.stderr)
+        _print_version_errors(errors)
         return 1
 
-    extras = []
-    if docs is not None:
-        extras.append(f"docs=v{docs}")
-    if plugin is not None:
-        extras.append(f"plugin={plugin}")
-    if market is not None:
-        extras.append(f"marketplace={market}")
-    if market_meta is not None:
-        extras.append(f"metadata={market_meta}")
-    if skill_ver is not None:
-        extras.append(f"VERSION={skill_ver}")
-    if release_pair is not None:
-        extras.append(f"release.md=v{release_pair[1]}")
-    suffix = f" ({', '.join(extras)})" if extras else ""
+    suffix = _version_ok_suffix(
+        [
+            (docs, f"docs=v{docs}"),
+            (plugin, f"plugin={plugin}"),
+            (market, f"marketplace={market}"),
+            (market_meta, f"metadata={market_meta}"),
+            (skill_ver, f"VERSION={skill_ver}"),
+        ],
+        release_pair,
+    )
     print(f"version OK {proj}{suffix}")
     return 0
 

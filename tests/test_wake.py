@@ -8,14 +8,17 @@ import os
 import subprocess
 import threading
 import time
-from contextlib import redirect_stdout
+from collections.abc import Iterator
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import cursor_goal.wake as wake_mod
+import cursor_goal.wake_config as wake_config_mod
 import cursor_goal.wake_process as wake_process_mod
-from cursor_goal.state import goal_lock
+from cursor_goal.state import GoalState
 from tests.conftest import run_cli
 
 
@@ -550,7 +553,7 @@ def test_disarm_unlink_oserror(wake_on: Path, monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_cmd_wake_oserror(wake_on: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def boom(**_kwargs: object) -> dict:
+    def boom(**_kwargs: object) -> dict[str, Any]:
         raise OSError("disk full")
 
     monkeypatch.setattr(wake_mod, "arm", boom)
@@ -564,7 +567,7 @@ def test_manage_arm_wake_oserror(
 ) -> None:
     import cursor_goal.manage as manage_mod
 
-    def boom() -> dict:
+    def boom() -> dict[str, Any]:
         raise OSError("cannot arm")
 
     monkeypatch.setattr(manage_mod, "wake_arm", boom)
@@ -909,7 +912,7 @@ def test_run_loop_acl_reharden_oserror_is_swallowed(
     def boom(*_a: object, **_k: object) -> None:
         raise OSError("acl failed")
 
-    monkeypatch.setattr(wake_mod, "harden_windows_acl", boom)
+    monkeypatch.setattr(wake_config_mod, "harden_windows_acl", boom)
     monkeypatch.setattr(
         wake_mod,
         "_record_wake_tick",
@@ -1198,18 +1201,51 @@ def test_windows_ownership_probe(
 
 
 def test_kill_pid_token_guards(wake_on: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mismatched ownership must not signal the pid; a match must."""
+    killed: list[int] = []
+    taskkills: list[list[str]] = []
+
+    def record_kill(pid: int, _sig: int) -> None:
+        killed.append(pid)
+
+    def record_run(cmd: list[str], **_k: object) -> object:
+        taskkills.append(list(cmd))
+
+        class Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return Result()
+
     monkeypatch.setattr(wake_process_mod, "_pid_alive", lambda _p: True)
+    monkeypatch.setattr(wake_process_mod, "_windows_pid_looks_owned", lambda _p: True)
+    monkeypatch.setattr(wake_process_mod, "_unix_pid_looks_owned", lambda _p: True)
+    monkeypatch.setattr(wake_process_mod, "_escalate_unix_sigkill", lambda _pid: None)
+    monkeypatch.setattr(wake_process_mod.os, "kill", record_kill)
+    monkeypatch.setattr(wake_process_mod.subprocess, "run", record_run)
+    _pin_windows_bins(monkeypatch)
+
     wake_mod._write_pid_record(777, "right")
     wake_mod._kill_pid(777, token="wrong")
+    assert killed == []
+    assert taskkills == []
+
     wake_mod._write_pid_record(888, "same")
     wake_mod._kill_pid(777, token="same")
-    # Matching token+pid falls through to platform kill paths.
+    assert killed == []
+    assert taskkills == []
+
     wake_mod._write_pid_record(777, "same")
-    monkeypatch.setattr(wake_process_mod, "_windows_pid_looks_owned", lambda _p: True)
-    monkeypatch.setattr(wake_process_mod.subprocess, "run", lambda *_a, **_k: None)
-    monkeypatch.setattr(wake_process_mod.os, "kill", lambda *_a, **_k: None)
-    _pin_windows_bins(monkeypatch)
     wake_mod._kill_pid(777, token="same")
+    if os.name == "nt":
+        assert killed == []
+        assert len(taskkills) == 1
+        assert taskkills[0][0].lower().endswith("taskkill.exe")
+        assert "777" in taskkills[0]
+    else:
+        assert taskkills == []
+        assert killed == [777]
 
 
 def test_unix_pid_owned_none_subprocess(
@@ -1288,11 +1324,12 @@ def test_wake_tick_skips_charge_when_owning_loop_alive(
     other_pid = os.getpid() + 1
     monkeypatch.setattr(wake_mod, "_owning_loop_pid_if_alive", lambda: other_pid)
     charged: list[bool] = []
-    monkeypatch.setattr(
-        wake_mod,
-        "_record_wake_tick",
-        lambda: charged.append(True) or wake_mod.WakeTickResult(status="ok"),
-    )
+
+    def record_tick() -> wake_mod.WakeTickResult:
+        charged.append(True)
+        return wake_mod.WakeTickResult(status="ok")
+
+    monkeypatch.setattr(wake_mod, "_record_wake_tick", record_tick)
     out = io.StringIO()
     with redirect_stdout(out):
         assert wake_mod.tick() == 0
@@ -1620,11 +1657,11 @@ def test_unix_ownership_via_proc_file(
         def read_bytes(self) -> bytes:
             return cmdline.read_bytes()
 
-    def path_factory(arg: object) -> object:
+    def path_factory(arg: object) -> Path:
         text = str(arg)
         if text.startswith("/proc/") and text.endswith("/cmdline"):
-            return ProcPath(text)
-        return real_path(arg)
+            return ProcPath(text)  # type: ignore[return-value]
+        return real_path(text)
 
     monkeypatch.setattr(wake_process_mod, "Path", path_factory)
     assert wake_process_mod._unix_pid_looks_owned(42) is True
@@ -2105,10 +2142,10 @@ def test_clear_orphan_wake_oserror_is_swallowed(
 
     real_unlink = Path.unlink
 
-    def boom_unlink(self: Path, *a: object, **k: object) -> None:
+    def boom_unlink(self: Path, missing_ok: bool = False) -> None:
         if self == wake_process_mod.wake_orphan_path():
             raise OSError("locked")
-        return real_unlink(self, *a, **k)
+        real_unlink(self, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", boom_unlink)
     # Must not raise: clear_orphan_wake() only logs and continues on failure.
@@ -2133,10 +2170,10 @@ def test_clear_pid_unconditional_oserror_is_swallowed(
     wake_process_mod._write_pid_record(123, "tok")
     real_unlink = Path.unlink
 
-    def boom_unlink(self: Path, *a: object, **k: object) -> None:
+    def boom_unlink(self: Path, missing_ok: bool = False) -> None:
         if self == wake_process_mod.wake_pid_path():
             raise OSError("locked")
-        return real_unlink(self, *a, **k)
+        real_unlink(self, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", boom_unlink)
     # Unconditional clear (no only_if_pid/only_if_token): must not raise.
@@ -2187,24 +2224,42 @@ def test_clear_pid_skips_record_rewritten_under_lock(
     wake_on: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A concurrent rewrite must not be unlinked by a stale only_if clearer."""
-    del monkeypatch
     wake_process_mod._write_pid_record(1, "old")
     started = threading.Event()
-    done_rewrite = threading.Event()
+    second_attempt = threading.Event()
+    errors: list[BaseException] = []
+    calls = {"n": 0}
+    real_lock = wake_process_mod.goal_lock
+
+    @contextmanager
+    def wrapped_lock() -> Iterator[None]:
+        calls["n"] += 1
+        holder = calls["n"]
+        if holder > 1:
+            second_attempt.set()
+        with real_lock():
+            if holder == 1:
+                started.set()
+            yield
+
+    monkeypatch.setattr(wake_process_mod, "goal_lock", wrapped_lock)
 
     def rewriter() -> None:
-        with goal_lock():
-            started.set()
-            time.sleep(0.15)
-            wake_process_mod._write_pid_record(2, "new")
-        done_rewrite.set()
+        try:
+            with wake_process_mod.goal_lock():
+                if not second_attempt.wait(timeout=5):
+                    raise TimeoutError("clearer did not enter goal_lock")
+                wake_process_mod._write_pid_record(2, "new")
+        except BaseException as exc:  # noqa: BLE001 — surface the worker failure
+            errors.append(exc)
 
     thread = threading.Thread(target=rewriter)
     thread.start()
     assert started.wait(timeout=5)
     wake_process_mod._clear_pid(only_if_pid=1, only_if_token="old")
-    assert done_rewrite.wait(timeout=5)
     thread.join(timeout=5)
+    assert errors == []
+    assert not thread.is_alive()
     assert wake_process_mod._read_pid() == 2
 
 
@@ -2267,3 +2322,241 @@ def test_windows_kill_refuses_missing_taskkill(
     )
     wake_mod._kill_pid(4242, token="owned")
     assert calls == []
+
+
+def test_wake_status_helpers_cover_empty_and_dead_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert wake_mod._record_pid({"pid": 15}) == 15
+    assert (
+        wake_mod._status_token({"token": ""}, {"token": "from-config"}) == "from-config"
+    )
+    assert wake_mod._status_token({"token": "from-pid"}, None) == "from-pid"
+    assert wake_mod._status_token(None, None) == ""
+    assert wake_mod._wake_ticks_remaining(None) is None
+    assert wake_mod._status_pid_flags(None) == (False, False)
+    monkeypatch.setattr(wake_mod, "_pid_alive", lambda _pid: False)
+    assert wake_mod._status_pid_flags(4) == (False, False)
+    monkeypatch.setattr(wake_mod, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(wake_mod, "_pid_looks_owned", lambda _pid: True)
+    assert wake_mod._status_pid_flags(4) == (True, True)
+
+
+def test_followup_prompt_mentions_broad_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = GoalState(condition="make the software production ready for the real world")
+    state.condition_updated_pending = True
+    monkeypatch.setattr(wake_mod, "snapshot_goal", lambda: state)
+    monkeypatch.setattr(wake_mod, "take_condition_updated_pending", lambda: None)
+    text = wake_mod._followup_prompt()
+    assert "Broad condition" in text
+
+
+def test_wake_dead_reason_skips_native_and_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wake_mod, "wake_enabled", lambda: True)
+    monkeypatch.setattr(wake_mod, "allow_dead_wake", lambda: False)
+    monkeypatch.setattr(wake_mod, "snapshot_goal", lambda: None)
+    assert wake_mod._wake_dead_reason() is None
+    state = GoalState(condition="ship the patch")
+    state.active = True
+    state.status = "pursuing"
+    state.native_continuation = True
+    monkeypatch.setattr(wake_mod, "snapshot_goal", lambda: state)
+    assert wake_mod._wake_dead_reason() is None
+    state.native_continuation = False
+    monkeypatch.setattr(
+        wake_mod,
+        "continuation_readiness",
+        lambda **_k: {"continuation_ready": True},
+    )
+    assert wake_mod._wake_dead_reason() is None
+
+
+def test_disarm_refuses_insecure_data_dir(
+    wake_on: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del wake_on
+    monkeypatch.setattr(
+        wake_mod, "_refuse_if_data_dir_unsafe", lambda: "unsafe data dir"
+    )
+    with pytest.raises(OSError, match="unsafe data dir"):
+        wake_mod.disarm()
+
+
+def test_probe_pid_dead_skips_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cursor_goal import wake_readiness
+
+    monkeypatch.setattr(wake_mod, "_read_pid_record", lambda: {"pid": 9, "token": "t"})
+    monkeypatch.setattr(wake_mod, "_pid_alive", lambda _pid: False)
+    probe = wake_readiness._probe_pid(wake_mod, None)
+    assert probe.alive is False
+    assert probe.ownership_checked is False
+
+
+def test_interval_seconds_rejects_corrupt_values() -> None:
+    default = wake_mod._clamp_interval(wake_mod.DEFAULT_INTERVAL_S)
+    assert wake_mod._interval_seconds(None) == default
+    assert wake_mod._interval_seconds(True) == default
+    assert wake_mod._interval_seconds(1.5) == default
+    assert wake_mod._interval_seconds("nope") == default
+    assert wake_mod._interval_seconds("30") == 30
+    assert wake_mod._interval_seconds(5) == 5
+
+
+def test_coalesce_rejects_naive_and_future_stamps(wake_on: Path) -> None:
+    wake_mod.arm(interval=30)
+    config = json.loads((wake_on / "wake.json").read_text(encoding="utf-8"))
+    config["last_nudge_source"] = "wake"
+    config["last_nudge_at"] = "2020-01-01T00:00:00"
+    assert wake_mod._nudge_within_coalesce_window(config) is False
+    config["last_nudge_at"] = "2999-01-01T00:00:00+00:00"
+    assert wake_mod._nudge_within_coalesce_window(config) is False
+    assert wake_mod._aware_utc("not-a-timestamp") is None
+
+
+def test_heartbeat_rejects_naive_stamp() -> None:
+    from cursor_goal import wake_readiness
+
+    assert (
+        wake_readiness._heartbeat_stale(
+            armed=True,
+            pid_alive=True,
+            last_emit_at="2000-01-01T00:00:00",
+            interval_s=5,
+        )
+        is False
+    )
+
+
+def test_arm_writes_pid_under_the_same_lock(wake_on: Path) -> None:
+    config = wake_mod.arm(interval=5, pid=4242)
+    record = json.loads((wake_on / "wake.pid").read_text(encoding="utf-8"))
+    assert record["pid"] == 4242
+    assert record["token"] == config["token"]
+
+
+def test_run_loop_refuses_when_acl_harden_returns_false(
+    wake_on: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del wake_on
+    monkeypatch.setattr(wake_config_mod, "harden_windows_acl", lambda *_a, **_k: False)
+    err = io.StringIO()
+    monkeypatch.setattr(wake_mod.sys, "stderr", err)
+    assert wake_mod.run_loop(interval=5) == 1
+    assert "ACL harden failed" in err.getvalue()
+
+
+def test_loop_stop_signal_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(KeyboardInterrupt):
+        wake_mod._request_loop_stop(15, None)
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("not the main thread")
+
+    monkeypatch.setattr(wake_config_mod.signal, "signal", boom)
+    wake_config_mod._install_loop_stop_signals()
+
+
+def test_status_report_does_not_probe_pid_twice(
+    wake_on: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert run_cli("manage", "create", "probe once")[0] == 0
+    wake_mod.arm(interval=5, pid=321)
+    calls = {"alive": 0, "owned": 0}
+
+    def alive(_pid: int) -> bool:
+        calls["alive"] += 1
+        return True
+
+    def owned(_pid: int) -> bool:
+        calls["owned"] += 1
+        return True
+
+    monkeypatch.setattr(wake_mod, "_pid_alive", alive)
+    monkeypatch.setattr(wake_mod, "_pid_looks_owned", owned)
+    report = wake_mod.status_report()
+    assert report["pid_alive"] is True
+    assert report["pid_owned"] is True
+    assert calls == {"alive": 1, "owned": 1}
+
+
+def test_continuation_uses_supplied_ownership(wake_on: Path) -> None:
+    del wake_on
+    assert run_cli("manage", "create", "owned flag")[0] == 0
+    denied = wake_mod.continuation_readiness(
+        enabled=True,
+        armed=True,
+        pid_alive=True,
+        pid_owned=False,
+        goal_pursuing=True,
+    )
+    assert denied["reason"] == "pid_unverified"
+    allowed = wake_mod.continuation_readiness(
+        enabled=True,
+        armed=True,
+        pid_alive=True,
+        pid_owned=True,
+        goal_pursuing=True,
+        last_emit_at="2099-01-01T00:00:00+00:00",
+        interval_s=30,
+    )
+    assert allowed["continuation_ready"] is True
+
+
+def test_unix_pid_alive_and_linux_zombies(monkeypatch: pytest.MonkeyPatch) -> None:
+    def kill_missing(_pid: int, _sig: int) -> None:
+        raise ProcessLookupError
+
+    monkeypatch.setattr(wake_process_mod.os, "kill", kill_missing)
+    assert wake_process_mod._unix_pid_alive(5) is False
+
+    def kill_denied(_pid: int, _sig: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(wake_process_mod.os, "kill", kill_denied)
+    assert wake_process_mod._unix_pid_alive(5) is True
+
+    def kill_oserror(_pid: int, _sig: int) -> None:
+        raise OSError("boom")
+
+    monkeypatch.setattr(wake_process_mod.os, "kill", kill_oserror)
+    assert wake_process_mod._unix_pid_alive(5) is False
+
+    class StatFile:
+        """Stand-in for a /proc stat path."""
+
+        def __init__(self, text: str | None, *, fail: bool = False) -> None:
+            self._text = text
+            self._fail = fail
+
+        def read_text(self, encoding: str = "utf-8", errors: str = "replace") -> str:
+            del encoding, errors
+            if self._fail or self._text is None:
+                raise OSError("missing")
+            return self._text
+
+    monkeypatch.setattr(
+        wake_process_mod, "Path", lambda _path: StatFile("12 (wake loop) Z 1")
+    )
+    assert wake_process_mod._linux_pid_is_zombie(12) is True
+    monkeypatch.setattr(
+        wake_process_mod, "Path", lambda _path: StatFile("12 (wake loop) S 1")
+    )
+    assert wake_process_mod._linux_pid_is_zombie(12) is False
+    monkeypatch.setattr(wake_process_mod, "Path", lambda _path: StatFile("no-paren"))
+    assert wake_process_mod._linux_pid_is_zombie(12) is False
+    monkeypatch.setattr(
+        wake_process_mod, "Path", lambda _path: StatFile(None, fail=True)
+    )
+    assert wake_process_mod._linux_pid_is_zombie(12) is False
+    assert wake_process_mod._proc_state("1 (x) R") == "R"
+    assert wake_process_mod._proc_state("short)") == ""
+
+    monkeypatch.setattr(wake_process_mod.os, "kill", lambda *_args: None)
+    monkeypatch.setattr(wake_process_mod, "_linux_pid_is_zombie", lambda _pid: True)
+    assert wake_process_mod._unix_pid_alive(5) is False
+    monkeypatch.setattr(wake_process_mod, "_linux_pid_is_zombie", lambda _pid: False)
+    assert wake_process_mod._unix_pid_alive(5) is True

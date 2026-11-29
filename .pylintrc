@@ -15,7 +15,7 @@ ignore =
     testing/samples
 ignore-patterns = ^\.#
 # Fail the run when the score drops below the configured floor.
-fail-under = 9.5
+fail-under = 10.0
 
 [MESSAGES CONTROL]
 # C011x: docstrings optional for small internal helpers

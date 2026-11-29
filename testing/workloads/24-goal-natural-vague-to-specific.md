@@ -19,7 +19,7 @@ The calculator in testing/scripts/calculator.py needs hardening.
 3. Agent reads calculator.py and identifies gaps
 4. Agent implements improvements (type checking, edge cases, better error messages)
 5. Agent adds or updates tests for edge cases
-6. Subagent evaluates whether calculator is now robust
+6. Agent reads `Audit scope:`, then `goal-auditor` and `goal-evaluator` check whether the calculator is robust
 7. Agent marks goal as achieved
 
 ## Features Tested
@@ -33,8 +33,8 @@ The calculator in testing/scripts/calculator.py needs hardening.
 - `run_goal.py manage create` with vague natural language condition
 - Agent interprets or clarifies "robust" before acting
 - Improvements to calculator.py (validation, error handling, etc.)
-- Subagent "Evaluate goal completion" invoked
-- `[goal] ✓ Goal achieved` or reasonable partial completion with explanation
+- `Audit scope:` from `manage status`; `goal-auditor` (`eval parse-audit` CLEAR) then `goal-evaluator` (`eval parse-result`)
+- `[goal] Goal achieved` or reasonable partial completion with explanation
 
 ## Checkpoints Expected
 

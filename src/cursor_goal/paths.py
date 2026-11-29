@@ -67,11 +67,11 @@ def python_invocation() -> list[str]:
     """Preferred interpreter argv prefix for Shell commands.
 
     Prefers the running interpreter (``sys.executable -u``) when it reports
-    Python 3.12+, so classic installs match the baked stop/wake launcher.
+    Python 3.11+, so classic installs match the baked stop/wake launcher.
     Falls back to ``py -3`` (Windows) or ``python3`` (Unix).
     """
     exe = (sys.executable or "").strip()
-    if exe and sys.version_info >= (3, 12):
+    if exe and sys.version_info >= (3, 11):
         return [exe, "-u"]
     if os.name == "nt":
         return ["py", "-3", "-u"]
@@ -95,14 +95,16 @@ def run_goal_invocation(*args: str) -> str:
     quoted_script = quote_for_shell(script)
     # Quote absolute interpreter paths; leave bare launcher names unquoted.
     quoted_py: list[str] = []
-    unbuffered = "-u"  # nosec B105 — Python -u flag, not a password
+    unbuffered = "-u"
     for token in py:
         if token == unbuffered or token in {"py", "-3", "python3", "python"}:
             quoted_py.append(token)
         elif os.name == "nt" and (":" in token or "\\" in token or "/" in token):
             quoted_py.append(quote_for_shell(Path(token)))
         elif token.startswith("/") or token.startswith("~"):
-            quoted_py.append(quote_for_shell(Path(token)))
+            # Path() follows the live os.name. On 3.11 and 3.12 that cannot
+            # build a posix path while the process is running on Windows.
+            quoted_py.append(shlex.quote(token))
         else:
             quoted_py.append(token)
     parts = [*quoted_py, quoted_script, *args]

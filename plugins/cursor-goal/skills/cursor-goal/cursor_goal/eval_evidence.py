@@ -101,6 +101,7 @@ def _audit_evidence_roots(state: GoalState) -> list[Path]:
 def _resolve_cited_file(raw: str, roots: list[Path]) -> Path | None:
     """Return *raw* as an existing file under one of *roots*, else None."""
     cleaned = raw.strip().strip("`\"'")
+    cleaned = re.sub(r":\d+(?::\d+)?$", "", cleaned)
     if not cleaned or cleaned.lower() in {":", "-", "n/a", "na"}:
         return None
     if "://" in cleaned:

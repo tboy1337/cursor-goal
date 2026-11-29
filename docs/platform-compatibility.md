@@ -1,6 +1,6 @@
 # Platform Compatibility
 
-cursor-goal targets **Cursor IDE only**. The harness is a **Python 3.12+** package; agent protocol and native `CreateGoal` layering (or stop-hook auto-continuation) are Cursor-specific. Codex origin is `/goal` (`codex-rs/ext/goal`). This repo installs `/cursor-goal` and uses Cursor's native `CreateGoal` / `UpdateGoal` tools when they are available. Cursor's `/goal` command stays the built-in default.
+cursor-goal targets **Cursor IDE only**. The harness is a **Python 3.11+** package; agent protocol and native `CreateGoal` layering (or stop-hook auto-continuation) are Cursor-specific. Codex origin is `/goal` (`codex-rs/ext/goal`). This repo installs `/cursor-goal` and uses Cursor's native `CreateGoal` / `UpdateGoal` tools when they are available. Cursor's `/goal` command stays the built-in default.
 
 **Install:** `./scripts/install-goal.sh` or `.\scripts\install-goal.ps1` from a full clone (see [install.md](install.md)).
 
@@ -27,7 +27,11 @@ src/cursor_goal/                   → ~/.cursor/skills/cursor-goal/cursor_goal/
 ~/.cursor/hooks.json               → stop, subagentStop (matcher: goal-evaluator and goal-auditor)
                                    → (Unix) <python> -u …/stop_hook.py
                                    → (Windows) …/stop_hook.cmd
-VERSION                            → ~/.cursor/skills/cursor-goal/VERSION (package stamp)
+VERSION                            → ~/.cursor/skills/cursor-goal/VERSION
+                                   → file text is the running package version
+                                     (install / sync-plugin-tree rewrite it;
+                                      doctor FAILs when it differs from the
+                                      package — not one frozen stamp)
 ```
 
 ## Maker ≠ Checker (multi-model)
@@ -59,7 +63,7 @@ python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval audit-spawn-con
 | `CURSOR_GOAL_NATIVE` | Debug/test escape hatch: when `0`/`false`/`off`, skip native CreateGoal continuation and use hooks plus wake |
 | `CURSOR_PLUGIN_ROOT` | Set by the Cursor plugin host for marketplace installs; skill/hook paths under the plugin tree |
 | `CURSOR_GOAL_SMOKE_BASE` | Absolute base directory for install-smoke / wake-smoke temp trees (avoids macOS `/var` → `/private/var` symlink doctor FAILs) |
-| `CURSOR_GOAL_PYTHON` | Absolute Python 3.12+ interpreter for marketplace/classic Windows `.cmd` launchers (required for reliable Teams marketplace on Windows) |
+| `CURSOR_GOAL_PYTHON` | Absolute Python 3.11+ interpreter for marketplace/classic Windows `.cmd` launchers (required for reliable Teams marketplace on Windows) |
 | `CURSOR_GOAL_EVAL_MODEL` | Evaluator model slug for `eval spawn-config` (default `composer-2.5`; `fast` is a known-invalid legacy value that falls back to the default) |
 | `CURSOR_GOAL_VALIDATE_TIMEOUT_SEC` | `eval validate` timeout in seconds (default 600; clamped to 25–3600). Invalid values fall back to 600 |
 | `CURSOR_GOAL_LOG` | Log level (`WARNING` default; invalid values fall back to WARNING). `last-stop-response.json` is always written on stop emit (redacted) |
@@ -67,8 +71,8 @@ python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval audit-spawn-con
 | `CURSOR_GOAL_STOP_DRAIN_MS` | Stop-hook stdout drain delay before exit (default ~250 on Windows, ~100 elsewhere; max 2000) |
 | `CURSOR_GOAL_WAKE` | When `0`/`false`/`off`, disable wake watchdog arming |
 | `CURSOR_GOAL_WAKE_INTERVAL_S` | Wake loop interval seconds (default 15, min 5, max 600) |
-| `CURSOR_GOAL_ALLOW_DEAD_WAKE` | When `1`/`true`/`yes`/`on`, silence the wake-dead warning printed by `eval validate`/`prompt`/`spawn-config` (they already continue by default) |
-| `CURSOR_GOAL_REQUIRE_WAKE` | When `1`/`true`/`yes`/`on`, restore the old strict behavior: `eval validate`/`prompt`/`spawn-config` **refuse** (exit 1) while pursuing without a live wake loop, instead of only warning |
+| `CURSOR_GOAL_ALLOW_DEAD_WAKE` | When `1`/`true`/`yes`/`on`, silence the wake-dead warning from `eval validate`, `prompt`, `spawn-config`, `audit-prompt`, and `audit-spawn-config` (they already continue by default) |
+| `CURSOR_GOAL_REQUIRE_WAKE` | When `1`/`true`/`yes`/`on`, those same eval commands **refuse** (exit 1) while pursuing without a live wake loop, instead of only warning |
 | `CURSOR_GOAL_ALLOW_ANY_WORKDIR` | When set, allow `--workdir` outside the create-time process cwd (still rejects symlink/junction/reparse) |
 | `CURSOR_GOAL_DENY_SHELL` | When `1`/`true`/`yes`/`on`, refuse shell-mode validation (argv only) |
 | `CURSOR_GOAL_LOG_SECRETS` | When set, DEBUG may log full validation commands (default: never) |
@@ -76,19 +80,60 @@ python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval audit-spawn-con
 
 ## Harness Commands
 
+Paths below are `…/run_goal.py` (classic or `manage harness-cmd`). `cursor-goal --help` is the same command set.
+
 | Command | Purpose |
 |---------|---------|
-| `…/run_goal.py parse "<input>"` | Parse `/cursor-goal` → JSON |
-| `…/run_goal.py manage …` | State lifecycle (`create`/`status`/`doctor`/`pause`/`resume`/`done`/`clear`) |
-| `…/run_goal.py eval validate` | Run `validation_command`; persist output |
-| `…/run_goal.py eval spawn-config` | JSON Task params for the evaluator |
-| `…/run_goal.py eval audit-spawn-config` | JSON Task params for the remaining-work auditor |
-| `…/run_goal.py eval prompt\|parse-result\|signal\|check` | Evaluator harness (`parse-result --stdin` / `@file` preferred on Windows) |
-| `…/run_goal.py eval audit-prompt\|parse-audit` | Remaining-work auditor harness (`parse-audit --stdin` / `@file` preferred on Windows) |
-| `…/run_goal.py stop` / `stop_hook.py` | Cursor stop hook stdin/stdout JSON |
-| `…/run_goal.py wake …` | Wake watchdog (`arm`/`tick`/`disarm`/`status`/`loop`) |
+| `parse "<input>"` | Parse `/cursor-goal` input to JSON |
+| `manage <subcommand>` | Goal lifecycle (table below) |
+| `eval <subcommand>` | Evaluator and remaining-work auditor (table below) |
+| `stop` | Cursor `stop` / `subagentStop` hook (stdin JSON to stdout JSON) |
+| `wake <subcommand>` | Wake watchdog (table below) |
+| `--version` / `version` | Print the running package version |
 
-State: `~/.cursor-goal/data/goal.json` (or `CURSOR_GOAL_DATA`). Treat that directory as **trusted-user state** — equivalent to shell trust. Create/validate refuse a group/world-writable data dir on Unix. Data-dir paths must not traverse symlink/junction/reparse ancestors (by design). Temporary `HOME` trees under macOS `/var/folders` (symlink to `/private/var/folders`) fail doctor unless you place the data dir on a real path (install-smoke uses `/private/tmp` or `CURSOR_GOAL_SMOKE_BASE`). `validation_command` may be executed by `eval validate` (prefers argv; falls back to `shell=True` / `COMSPEC` on Windows for metacharacters only when the goal has `shell_ok=true` via `--allow-shell` and `CURSOR_GOAL_DENY_SHELL` is unset — new goals default to `shell_ok=false`). Optional `workdir` (schema v1) binds validation cwd. Unix uses `0700` on the data dir and `0600` on state files. Windows best-effort `icacls` strips inheritance then grants the current user full control on the data dir (skip with `CURSOR_GOAL_SKIP_ACL=1`; loud warning if grant fails after strip). Corrupt `goal.json` is quarantined to `goal.json.corrupt.<UTC>`. Exclusive `goal.lock` times out after ~10s on both Unix and Windows. Stop emits always write `last-stop-response.json`.
+### `manage`
+
+| Subcommand | Purpose |
+|------------|---------|
+| `create "<condition>"` | Create a goal. Flags: `--test`, `--budget`, `--wake-budget`, `--workdir`, `--allow-shell`, `--deny-shell`, `--force`, `--native`, `--no-native`. Success with native prints `Native continuation: true` |
+| `status` | State report. Always prints `Native continuation: true` or `false`, and `Audit scope: broad (confirm-pass required)` or `Audit scope: narrow`. That Audit scope line is authoritative |
+| `doctor` | Install / health diagnostics |
+| `harness-cmd` | Resolved `run_goal.py` and wake-loop invocation |
+| `native-on` | Record CreateGoal success when create omitted `--native`. Disarms wake. Prints `[goal] Native continuation recorded.` `CURSOR_GOAL_NATIVE=0` refuses it |
+| `pause` | Pause auto-continuation (user `/cursor-goal pause` only) |
+| `resume` | Resume a paused or blocked goal |
+| `update "<condition>"` | Change the condition in place (invalidates CLEAR+YES) |
+| `blocked "<reason>"` | Record an impasse. Exit 0 and `Goal blocked after N consecutive turns` when status becomes `blocked` (third same reason). Exit 1 and `Block recorded (N/3)` while status stays `pursuing` (the streak was stored). Exit 1 with `Cannot record blocked` or `No active goal` means nothing was stored |
+| `done` | Mark achieved (YES + CLEAR; broad also needs confirm-pass). `--force` is logged recovery |
+| `clear` | Remove the goal |
+
+### `eval`
+
+Every subcommand except `help` refuses an insecure data directory. `validate`, `prompt`, `spawn-config`, `audit-prompt`, and `audit-spawn-config` also run the wake-dead check (warning by default; exit 1 only when `CURSOR_GOAL_REQUIRE_WAKE=1`).
+
+| Subcommand | Purpose |
+|------------|---------|
+| `validate` | Run `validation_command`; persist output |
+| `prompt` | Evaluator prompt from `goal.json`. Optional `--work-summary` |
+| `spawn-config` | JSON Task params for `goal-evaluator` |
+| `audit-prompt` | Remaining-work auditor prompt (no work summary). `--confirm` is the broad confirm-pass |
+| `audit-spawn-config` | JSON Task params for `goal-auditor` (`inherit`, readonly) |
+| `parse-result` | Parse YES/NO from `"<output>"`, `--stdin`, or `@file`. Optional `--allow-cwd`. Auto-signal on YES. Prefer `--stdin` on Windows |
+| `parse-audit` | Parse CLEAR/REMAINING the same way. Optional `--confirm`. Auto-signal on CLEAR |
+| `signal` | Record a YES-bound signal. Prefer `parse-result`. `--force` is recovery |
+| `check` | Verify the evaluator ran (exit 0/1) |
+
+### `wake`
+
+| Subcommand | Purpose |
+|------------|---------|
+| `arm` | Write `wake.json`. Optional `--interval N` |
+| `tick` | Emit `AGENT_GOAL_WAKE` when the goal is pursuing |
+| `disarm` | Stop the loop (if any) and clear wake state |
+| `status` | Print wake status JSON |
+| `loop` | Sleep/tick until disarmed or not pursuing. Optional `--interval N` |
+
+State: `~/.cursor-goal/data/goal.json` (or `CURSOR_GOAL_DATA`). Treat that directory as **trusted-user state** — equivalent to shell trust. Create/validate refuse a group/world-writable data dir on Unix. Data-dir paths must not traverse symlink/junction/reparse ancestors (by design). Temporary `HOME` trees under macOS `/var/folders` (symlink to `/private/var/folders`) fail doctor unless you place the data dir on a real path (install-smoke uses `/private/tmp` or `CURSOR_GOAL_SMOKE_BASE`). `validation_command` may be executed by `eval validate` (prefers argv; falls back to `shell=True` / `COMSPEC` on Windows for metacharacters only when the goal has `shell_ok=true` via `--allow-shell` and `CURSOR_GOAL_DENY_SHELL` is unset — new goals default to `shell_ok=false`). Optional `workdir` (schema v1) binds validation cwd. Unix uses `0700` on the data dir and `0600` on state files. Windows best-effort ACL harden is **one** `icacls` call with `/inheritance:r` and `/grant:r` together. The grant principal is the process token SID (`*S-1-…`) when Windows returns one, otherwise the current username. A failed call restores inheritance with `/inheritance:e` (best-effort) and records a hard failure. Skip with `CURSOR_GOAL_SKIP_ACL=1`. Corrupt `goal.json` is quarantined to `goal.json.corrupt.<UTC>`. Exclusive `goal.lock` times out after ~10s on both Unix and Windows. Stop emits always write `last-stop-response.json`.
 
 ## Subagent Invocation Pattern
 
@@ -121,5 +166,5 @@ On Windows, pipe the response into `eval parse-result --stdin` (or use `@file`) 
 - **Primary evaluation is in-turn.** After validation, spawn `goal-auditor` then `goal-evaluator`. The `stop`/`subagentStop` hooks are Cursor's documented continuation mechanism, not the evaluator — they only keep the turn loop going.
 - `eval validate` defaults to a 600s timeout (`CURSOR_GOAL_VALIDATE_TIMEOUT_SEC`, clamped 25–3600). Timeouts count as failed validation. Do not replace the user's `--test` with a shorter proxy.
 - Installer sets `loop_limit: null` so product `turn_budget` governs length (Cursor default would be 5).
-- Prefer `--test "..."` for compound validation commands; NL runner hints truncate at `&&` / `|` / `;`.
-- **Windows stop-hook mitigation:** installer writes `stop_hook.cmd` (cmd.exe launcher with absolute Python) and the Python hook flushes + waits (~250ms on Windows via `CURSOR_GOAL_STOP_DRAIN_MS`) before exit so Cursor's stdout reader can catch `followup_message` ([Cursor race](https://forum.cursor.com/t/race-condition-silently-disables-hooks-that-exit-quickly/165818)). Residual risk remains until Cursor ships a permanent launcher fix. Always writes `last-stop-response.json`. **Wake watchdog** (`wake loop` + `notify_on_output`) is a best-effort, undocumented supplement that continues goals when followups drop — see [cursor-windows-stop-hook-race.md](cursor-windows-stop-hook-race.md) and [known-limitations.md](known-limitations.md).
+- Prefer `--test "..."` for compound validation commands. A natural-language runner hint that contains `&&`, `||`, `;`, or `|` is **refused** (empty `test_cmd` plus a warning). It is not truncated to the first segment. Pass an explicit `--test`.
+- **Windows stop-hook mitigation:** installer writes `stop_hook.cmd` (cmd.exe launcher; baked absolute Python when `CURSOR_GOAL_PYTHON` is unset) and the Python hook flushes + waits (~250ms on Windows via `CURSOR_GOAL_STOP_DRAIN_MS`) before exit so Cursor's stdout reader can catch `followup_message` ([Cursor race](https://forum.cursor.com/t/race-condition-silently-disables-hooks-that-exit-quickly/165818)). When `CURSOR_GOAL_PYTHON` is set, classic and marketplace `.cmd` launchers validate it in PowerShell and branch with `if errorlevel` (no `findstr` pipe). Residual risk remains until Cursor ships a permanent launcher fix. Always writes `last-stop-response.json`. **Wake watchdog** (`wake loop` + `notify_on_output`) is a best-effort, undocumented supplement that continues goals when followups drop — see [cursor-windows-stop-hook-race.md](cursor-windows-stop-hook-race.md) and [known-limitations.md](known-limitations.md).

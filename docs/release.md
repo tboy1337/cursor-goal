@@ -2,7 +2,7 @@
 
 Checklist for cutting a tagged GitHub Release (`vX.Y.Z`).
 
-Current package version is **5.1.11**. The public GitHub tag for this release is **`v5.1.11`**. After tagging, the install doc pin works with `git clone --branch v5.1.11`.
+Current package version is **5.1.12**. The public GitHub tag for this release is **`v5.1.12`**. After tagging, the install doc pin works with `git clone --branch v5.1.12`.
 
 ## Manual Cursor IDE smoke (before pushing a version bump)
 
@@ -14,12 +14,14 @@ Harness unit tests do not cover the IDE. After install, smoke in Cursor:
 4. Run `eval validate` (clears any prior CLEAR + YES), spawn a **new** `goal-auditor` (`eval parse-audit` CLEAR on the current tree), then `goal-evaluator`, `manage done` on matching CLEAR + YES
 5. On Windows: if Hooks UI shows `{}` while `last-stop-response.json` has `followup_message`, confirm wake still continues the goal
 
+**Native mode** (when `CreateGoal` is in the tool list): create with `--native`, or run `manage native-on` after a create that omitted it. Expect `Native continuation: true`, no `GOAL_WAKE_REQUIRED`, and worker `stop` followups off. After CLEAR + YES, `manage done` then `UpdateGoal` complete. `--no-native` (and `CURSOR_GOAL_NATIVE=0`) keeps the wake handshake in steps 2–3.
+
 Non-IDE wake smoke: `python scripts/wake-smoke.py` (also run by `scripts/verify.py`)
 
 ## Prerequisites
 
 - Working tree clean
-- Python 3.12+ with `pip install -e ".[dev]"`
+- Python 3.11+ with `pip install -e ".[dev]"`
 
 ## Steps
 
@@ -27,6 +29,7 @@ Non-IDE wake smoke: `python scripts/wake-smoke.py` (also run by `scripts/verify.
    - [`src/cursor_goal/__init__.py`](../src/cursor_goal/__init__.py) (`__version__`)
    - [`pyproject.toml`](../pyproject.toml) (`[project].version`)
    - Update the tagged-clone pin in [`docs/install.md`](install.md) to `vX.Y.Z`
+   - Update the "Current package version" / tag sentence at the top of [`docs/release.md`](release.md) to the same version
 
 2. **Regenerate the plugin / marketplace tree**
 

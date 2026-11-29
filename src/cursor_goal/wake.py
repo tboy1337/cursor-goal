@@ -28,10 +28,11 @@ import secrets
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from cursor_goal.bounded_io import read_text_capped
 from cursor_goal.logging_config import get_logger
 from cursor_goal.paths import wake_loop_invocation
 from cursor_goal.state import (
@@ -55,6 +56,12 @@ from cursor_goal.validation import (
     condition_prompt_block,
     is_broad_condition,
 )
+from cursor_goal.wake_config import (
+    _aware_utc,
+    _install_loop_stop_signals,
+    _loop_acl_ok,
+    _request_loop_stop,
+)
 from cursor_goal.wake_process import (  # noqa: F401 — re-exports for callers
     _clear_pid,
     _kill_pid,
@@ -67,7 +74,6 @@ from cursor_goal.wake_process import (  # noqa: F401 — re-exports for callers
     wake_pid_path,
 )
 from cursor_goal.wake_readiness import _heartbeat_stale, continuation_readiness
-from cursor_goal.win_acl import harden_windows_acl
 
 logger = get_logger("cursor_goal.wake")
 
@@ -89,6 +95,22 @@ def wake_enabled() -> bool:
     """Return False when CURSOR_GOAL_WAKE disables the watchdog."""
     raw = os.environ.get("CURSOR_GOAL_WAKE", "1").strip().lower()
     return raw not in {"0", "false", "no", "off"}
+
+
+def _interval_seconds(raw: object) -> int:
+    """Clamp a wake interval. Corrupt values use the default."""
+    if isinstance(raw, str):
+        try:
+            parsed = int(raw)
+        except ValueError:
+            logger.warning("Corrupt wake interval_s=%r; using default", raw)
+            return _clamp_interval(DEFAULT_INTERVAL_S)
+        return _clamp_interval(parsed)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        if raw is not None:
+            logger.warning("Corrupt wake interval_s=%r; using default", raw)
+        return _clamp_interval(DEFAULT_INTERVAL_S)
+    return _clamp_interval(raw)
 
 
 def _interval_from_env_or(default: int) -> int:
@@ -153,7 +175,7 @@ def _read_wake_config() -> dict[str, Any] | None:
         return None
     try:
         # utf-8-sig tolerates a BOM (e.g. from a Windows editor).
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(read_text_capped(path))
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning("Could not read %s: %s", path, exc)
         return None
@@ -448,14 +470,14 @@ def _nudge_within_coalesce_window(config: dict[str, Any] | None) -> bool:
     raw = config.get("last_nudge_at")
     if not raw or not isinstance(raw, str):
         return False
-    try:
-        stamped = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
+    stamped = _aware_utc(raw)
+    if stamped is None:
         return False
-    interval = _clamp_interval(int(config.get("interval_s") or DEFAULT_INTERVAL_S))
-    age = (
-        datetime.now(timezone.utc) - stamped.astimezone(timezone.utc)
-    ).total_seconds()
+    interval = _interval_seconds(config.get("interval_s"))
+    age = (datetime.now(UTC) - stamped).total_seconds()
+    if age < 0:
+        logger.info("Wake coalesce ignored future last_nudge_at")
+        return False
     return age < float(interval)
 
 
@@ -484,8 +506,8 @@ def _touch_last_emit() -> None:
             logger.debug("Could not update wake last_emit_at: %s", exc)
 
 
-def arm(*, interval: int | None = None) -> dict[str, Any]:
-    """Write wake.json. Returns config dict (may be empty if disabled)."""
+def arm(*, interval: int | None = None, pid: int | None = None) -> dict[str, Any]:
+    """Write wake.json. When *pid* is set, write wake.pid in the same lock."""
     if not wake_enabled():
         logger.info("Wake arm skipped (CURSOR_GOAL_WAKE disabled)")
         return {}
@@ -506,12 +528,17 @@ def arm(*, interval: int | None = None) -> dict[str, Any]:
     }
     with goal_lock():
         _write_wake_config(config)
+        if pid is not None:
+            _write_pid_record(pid, token)
     logger.info("Wake armed interval_s=%s token=%s", seconds, token[:8])
     return config
 
 
 def disarm(*, kill_loop: bool = True) -> bool:
     """Remove wake state; optionally signal the loop process. Returns True if armed."""
+    insecure = _refuse_if_data_dir_unsafe()
+    if insecure is not None:
+        raise OSError(insecure)
     with goal_lock():
         existed = wake_json_path().is_file() or wake_pid_path().is_file()
         # Clear config first so a running loop exits on next slice check.
@@ -637,25 +664,97 @@ def format_wake_required_line(config: dict[str, Any]) -> str:
     return f"{GOAL_WAKE_REQUIRED_PREFIX} {payload}"
 
 
+def _record_pid(record: dict[str, Any] | None) -> int | None:
+    """Return the integer pid from a wake.pid record."""
+    if record is None:
+        return None
+    return int(record["pid"])
+
+
+def _status_token(record: dict[str, Any] | None, config: dict[str, Any] | None) -> str:
+    """Prefer the pid-file token, then the wake.json token."""
+    if record is not None:
+        token = str(record.get("token") or "")
+        if token:
+            return token
+    if config is None:
+        return ""
+    return str(config.get("token") or "")
+
+
+def _config_value(config: dict[str, Any] | None, key: str) -> Any:
+    """Return a wake.json field, or None when config is absent."""
+    if config is None:
+        return None
+    return config.get(key)
+
+
+def _wake_ticks_remaining(state: GoalState | None) -> int | None:
+    """Return wake budget still available, or None when no goal is loaded."""
+    if state is None:
+        return None
+    return max(0, int(state.wake_budget) - int(state.wake_ticks))
+
+
+def _status_pid_flags(pid: int | None) -> tuple[bool, bool]:
+    """Return ``(pid_alive, pid_owned)`` for a wake loop pid."""
+    if pid is None:
+        return False, False
+    alive = _pid_alive(pid)
+    if not alive:
+        return False, False
+    return True, _pid_looks_owned(pid)
+
+
+def _masked_wake_config(
+    config: dict[str, Any] | None, token: str
+) -> dict[str, Any] | None:
+    """Return wake.json with the generation token reduced to a prefix."""
+    if config is None:
+        return None
+    preview = (token[:8] + "…") if token else None
+    return {**config, "token": preview}
+
+
+def _token_preview(token: str) -> str | None:
+    """Return the status-JSON token prefix, including the ellipsis."""
+    if not token:
+        return None
+    return token[:8] + "…"
+
+
+def _token_prefix(token: str) -> str | None:
+    """Return the bare token prefix shown in status JSON."""
+    if not token:
+        return None
+    return token[:8]
+
+
+def _state_field(state: GoalState | None, name: str) -> Any:
+    """Return a goal field, or None when no goal is loaded."""
+    if state is None:
+        return None
+    return getattr(state, name)
+
+
 def status_report() -> dict[str, Any]:
     """Return wake status as a JSON-serializable dict."""
     config = _read_wake_config()
     record = _read_pid_record()
-    pid = int(record["pid"]) if record is not None else None
-    token = str((record or {}).get("token") or (config or {}).get("token") or "")
+    pid = _record_pid(record)
+    token = _status_token(record, config)
     state = snapshot_goal()
-    wake_remaining = None
-    if state is not None:
-        wake_remaining = max(0, int(state.wake_budget) - int(state.wake_ticks))
-    pid_alive = _pid_alive(pid) if pid is not None else False
-    pid_owned = _pid_looks_owned(pid) if pid_alive and pid is not None else False
+    pid_alive, pid_owned = _status_pid_flags(pid)
     pursuing = _goal_is_pursuing()
-    interval_s = (config or {}).get("interval_s")
-    last_emit_at = (config or {}).get("last_emit_at")
-    # Let continuation_readiness re-read PID so ownership is enforced.
+    interval_s = _config_value(config, "interval_s")
+    last_emit_at = _config_value(config, "last_emit_at")
+    # Pass the probe this function already made. A second probe would spawn
+    # another PowerShell or /proc read for the same pid.
     readiness = continuation_readiness(
         enabled=wake_enabled(),
         armed=config is not None,
+        pid_alive=pid_alive,
+        pid_owned=pid_owned,
         goal_pursuing=pursuing,
         last_emit_at=last_emit_at,
         interval_s=interval_s,
@@ -664,22 +763,18 @@ def status_report() -> dict[str, Any]:
     return {
         "enabled": wake_enabled(),
         "armed": config is not None,
-        "config": (
-            {**config, "token": (token[:8] + "…") if token else None}
-            if config is not None
-            else None
-        ),
+        "config": _masked_wake_config(config, token),
         "pid": pid,
-        "token": (token[:8] + "…") if token else None,
-        "token_prefix": token[:8] if token else None,
+        "token": _token_preview(token),
+        "token_prefix": _token_prefix(token),
         "pid_alive": pid_alive,
         "pid_owned": pid_owned,
         "goal_pursuing": pursuing,
         "interval_s": interval_s,
         "last_emit_at": last_emit_at,
-        "wake_ticks": None if state is None else state.wake_ticks,
-        "wake_budget": None if state is None else state.wake_budget,
-        "wake_remaining": wake_remaining,
+        "wake_ticks": _state_field(state, "wake_ticks"),
+        "wake_budget": _state_field(state, "wake_budget"),
+        "wake_remaining": _wake_ticks_remaining(state),
         "sentinel": SENTINEL_PREFIX,
         "notify_pattern": NOTIFY_PATTERN,
         "pattern": NOTIFY_PATTERN,
@@ -793,21 +888,18 @@ def run_loop(*, interval: int | None = None) -> int:
         print(unsafe, file=sys.stderr)
         return 1
 
-    # Re-verify ACL harden at loop start (process-local cache can go stale).
-    try:
-        harden_windows_acl(data_dir(check_writable=False), force=True)
-    except OSError as exc:
-        logger.warning("Wake loop ACL re-harden failed: %s", exc)
+    if not _loop_acl_ok():
+        return 1
+    _install_loop_stop_signals()
 
     _kill_existing_loop()
-    config = arm(interval=interval)
+    my_pid = os.getpid()
+    config = arm(interval=interval, pid=my_pid)
     if not config:
         return 0
 
-    seconds = int(config["interval_s"])
+    seconds = _interval_seconds(config.get("interval_s"))
     token = str(config["token"])
-    my_pid = os.getpid()
-    _write_pid_record(my_pid, token)
     logger.info(
         "Wake loop started pid=%s interval_s=%s token=%s",
         my_pid,
@@ -816,7 +908,7 @@ def run_loop(*, interval: int | None = None) -> int:
     )
     print(
         f"[goal] Wake loop running (pid={my_pid}, every {seconds}s). "
-        f"Notify pattern: ^{SENTINEL_PREFIX}",
+        f"Notify pattern: {NOTIFY_PATTERN}",
         file=sys.stderr,
     )
 
@@ -858,80 +950,19 @@ def _parse_interval_flag(argv: list[str]) -> tuple[int | None, list[str]]:
     return interval, rest
 
 
-# pylint: disable-next=too-many-return-statements,too-many-branches
-def cmd_wake(
-    argv: list[str],
-) -> int:
-    """CLI: wake arm|tick|disarm|status|loop."""
-    if not argv or argv[0] in {"-h", "--help", "help"}:
-        _print_help()
-        return 0 if argv and argv[0] in {"-h", "--help", "help"} else 1
+def cmd_wake(argv: list[str]) -> int:
+    """CLI: wake arm|tick|disarm|status|loop.
 
-    command = argv[0]
-    rest = argv[1:]
+    Dispatch lives in :mod:`cursor_goal.wake_cli`, imported here so this
+    module stays within the line limit and tests can still monkeypatch
+    ``cursor_goal.wake`` before the command runs.
+    """
+    # Deferred: wake_cli imports this module, so the import cannot be at top.
+    from cursor_goal.wake_cli import (  # isort: skip  # pylint: disable=import-outside-toplevel
+        cmd_wake as _dispatch_wake,
+    )
 
-    try:
-        if command == "arm":
-            interval, leftover = _parse_interval_flag(rest)
-            if leftover:
-                print(
-                    f"[goal] Error: unexpected arguments: {' '.join(leftover)}",
-                    file=sys.stderr,
-                )
-                return 1
-            if not wake_enabled():
-                print("[goal] Wake disabled (CURSOR_GOAL_WAKE=0).")
-                return 0
-            config = arm(interval=interval)
-            print("[goal] Wake armed:")
-            print(f"  Interval: {config['interval_s']}s")
-            print(f"  Sentinel: {config['sentinel']}")
-            print(f"  Notify pattern: {config['notify_pattern']}")
-            print(
-                "  Start loop in background with notify_on_output, then continue work."
-            )
-            try:
-                print(f"  {wake_loop_invocation()}")
-            except ValueError as exc:
-                logger.warning("Could not resolve wake loop path: %s", exc)
-                print("  (resolve with: manage harness-cmd)")
-            return 0
-
-        if command == "tick":
-            return tick()
-
-        if command == "disarm":
-            existed = disarm(kill_loop=True)
-            if existed:
-                print("[goal] Wake disarmed.")
-            else:
-                print("[goal] Wake was not armed.")
-            return 0
-
-        if command == "status":
-            report = status_report()
-            print(json.dumps(report, indent=2, ensure_ascii=False))
-            return 0
-
-        if command == "loop":
-            interval, leftover = _parse_interval_flag(rest)
-            if leftover:
-                print(
-                    f"[goal] Error: unexpected arguments: {' '.join(leftover)}",
-                    file=sys.stderr,
-                )
-                return 1
-            return run_loop(interval=interval)
-    except ValueError as exc:
-        print(f"[goal] Error: {exc}", file=sys.stderr)
-        return 1
-    except OSError as exc:
-        print(f"[goal] Error: {exc}", file=sys.stderr)
-        return 1
-
-    print(f"[goal] Error: unknown wake command: {command}", file=sys.stderr)
-    _print_help()
-    return 1
+    return _dispatch_wake(argv)
 
 
 def _print_help() -> None:

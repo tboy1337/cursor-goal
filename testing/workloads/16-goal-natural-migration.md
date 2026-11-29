@@ -17,7 +17,7 @@ Migrate testing/scripts/user_service.js and related files from legacy_api.js to 
 3. Agent identifies all legacy fetch call sites
 4. Agent migrates each call site to HttpClient
 5. Agent verifies build/tests pass
-6. Subagent evaluates migration completeness
+6. Agent reads `Audit scope:`, then `goal-auditor` and `goal-evaluator` check migration completeness
 7. Agent marks goal as achieved
 
 ## Features Tested
@@ -31,9 +31,9 @@ Migrate testing/scripts/user_service.js and related files from legacy_api.js to 
 
 - `run_goal.py manage create` without `--test` or `--budget`
 - Natural language condition in goal create command
-- Subagent "Evaluate goal completion" invoked
+- `Audit scope:` from `manage status`; `goal-auditor` (`eval parse-audit` CLEAR) then `goal-evaluator` (`eval parse-result`)
 - `YES:` or `NO:` evaluation response
-- `[goal] ✓ Goal achieved` on completion
+- `[goal] Goal achieved` on completion
 - No references to legacyFetch remaining in migrated files
 
 ## Checkpoints Expected

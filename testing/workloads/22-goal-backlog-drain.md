@@ -22,7 +22,7 @@ Implement every TODO: priority validation, error handling, soft delete, sorting,
    - Case-insensitive search
    - Average completion time in get_stats()
 4. Agent removes or resolves all TODO comments
-5. Subagent evaluates backlog completeness
+5. Agent reads `Audit scope:`, then `goal-auditor` and `goal-evaluator` check the backlog
 6. Agent marks goal as achieved
 
 ## Features Tested
@@ -37,8 +37,8 @@ Implement every TODO: priority validation, error handling, soft delete, sorting,
 - `run_goal.py manage create` with natural language condition
 - All TODO comments addressed in todo_app.py
 - No remaining `# TODO:` comments in file
-- Subagent "Evaluate goal completion" invoked
-- `[goal] ✓ Goal achieved` on completion
+- `Audit scope:` from `manage status`; `goal-auditor` (`eval parse-audit` CLEAR) then `goal-evaluator` (`eval parse-result`)
+- `[goal] Goal achieved` on completion
 
 ## Checkpoints Expected
 

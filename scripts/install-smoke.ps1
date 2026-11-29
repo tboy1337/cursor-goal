@@ -100,7 +100,7 @@ try {
     Write-Host ("[install-smoke] VERSION={0}" -f ((Get-Content -LiteralPath $versionFile -Raw).Trim()))
 
     $py = Find-GoalPython
-    if (-not $py) { throw "Python 3.12+ required for smoke verify" }
+    if (-not $py) { throw "Python 3.11+ required for smoke verify" }
     Write-Host "[install-smoke] Running manage status..."
     $statusOut = & $py.Exe @($py.PrefixArgs) "-u" $runGoal "manage" "status" 2>&1 | Out-String
     if ($statusOut -notmatch "No active goal") {
@@ -156,6 +156,33 @@ try {
     if (-not (Test-Path $backupRoot)) {
         throw "Missing backup root $backupRoot"
     }
+
+    $hookData = Join-Path $tmpHome "hook-data"
+    New-Item -ItemType Directory -Force -Path $hookData | Out-Null
+    $env:CURSOR_GOAL_DATA = (Resolve-Path -LiteralPath $hookData).Path
+    # Baked interpreter, not an ambient CURSOR_GOAL_PYTHON override.
+    Remove-Item Env:CURSOR_GOAL_PYTHON -ErrorAction SilentlyContinue
+    $payloadPath = Join-Path $tmpHome "stop-payload.json"
+    $hookStdout = Join-Path $tmpHome "stop-hook-stdout.txt"
+    $hookStderr = Join-Path $tmpHome "stop-hook-stderr.txt"
+    $runner = Join-Path $tmpHome "invoke-stop-hook.cmd"
+    Set-Content -LiteralPath $payloadPath -Value '{"status":"completed","loop_count":0}' -Encoding ascii
+    @(
+        '@echo off',
+        'setlocal',
+        "$cmd < `"$payloadPath`" > `"$hookStdout`" 2> `"$hookStderr`"",
+        'exit /b %ERRORLEVEL%'
+    ) | Set-Content -LiteralPath $runner -Encoding ascii
+    Write-Host "[install-smoke] Invoking stop hook against $env:CURSOR_GOAL_DATA"
+    & cmd.exe /d /c "`"$runner`""
+    if ($LASTEXITCODE -ne 0) {
+        $hookErrText = ""
+        if (Test-Path -LiteralPath $hookStderr) {
+            $hookErrText = Get-Content -LiteralPath $hookStderr -Raw -ErrorAction SilentlyContinue
+        }
+        throw "Installed stop hook failed with exit ${LASTEXITCODE}: $hookErrText"
+    }
+    Remove-Item Env:CURSOR_GOAL_DATA -ErrorAction SilentlyContinue
 
     Write-Host "[install-smoke] Uninstalling..."
     $env:CURSOR_GOAL_SKIP_MAIN = "1"

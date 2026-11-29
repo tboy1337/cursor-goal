@@ -2,6 +2,7 @@
 # uninstall-goal.sh — Remove /cursor-goal install artifacts from Cursor user config
 
 set -euo pipefail
+CDPATH=''
 
 INSTALL_DIR="${HOME}/.cursor/skills/cursor-goal"
 LEGACY_INSTALL_DIR="${HOME}/.cursor/skills/goal"
@@ -16,14 +17,14 @@ AGENT_PROVENANCE_MARKER="cursor-goal:managed-agent"
 # a hand-authored file with the same name that the user deliberately created
 # or edited (no provenance marker == not ours to delete).
 is_goal_managed_agent_file() {
-  [ -f "$1" ] && grep -q -- "$AGENT_PROVENANCE_MARKER" "$1" 2>/dev/null
+  [ -f "$1" ] && grep -Eq -- "$AGENT_PROVENANCE_MARKER" "$1" 2>/dev/null
 }
 
 detect_python() {
   local cand abs
   for cand in python3 python; do
     if command -v "$cand" >/dev/null 2>&1; then
-      if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1; then
+      if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
         abs="$("$cand" -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
         if [ -n "$abs" ]; then
           echo "$abs"
@@ -68,7 +69,7 @@ import sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
-data = json.loads(path.read_text(encoding="utf-8"))
+data = json.loads(path.read_text(encoding="utf-8-sig"))
 hooks = data.get("hooks") or {}
 
 def is_goal_hook(item: object, marker: str) -> bool:
@@ -85,7 +86,11 @@ for event, marker in (
     hooks[event] = [item for item in entries if not is_goal_hook(item, marker)]
 data["hooks"] = hooks
 tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+fd = os.open(tmp, flags, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+    handle.write(payload)
 tmp.replace(path)
 print("hooks cleaned")
 PY

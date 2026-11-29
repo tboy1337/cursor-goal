@@ -156,42 +156,47 @@ def _finalize_create_wake_state(*, wake_on: bool) -> int | None:
     return None
 
 
-def cmd_create(argv: list[str]) -> int:
-    try:
-        args = _parse_create_argv(argv)
-    except ValueError as exc:
-        print(f"[goal] Error: {exc}", file=sys.stderr)
-        return 1
-
+def _create_request_error(args: _CreateArgs) -> str | None:
     error = _validate_create(args)
     if error is not None:
-        print(error, file=sys.stderr)
-        return 1
+        return error
+    return _refuse_shell_metachar_validation(args)
 
-    shell_error = _refuse_shell_metachar_validation(args)
-    if shell_error is not None:
-        print(shell_error, file=sys.stderr)
-        return 1
 
+def _create_budgets(args: _CreateArgs) -> tuple[int, int]:
+    """Return clamped ``(turn_budget, wake_budget)`` for a new goal."""
     turn_budget = clamp_turn_budget(args.budget)
-    wake_budget = (
-        clamp_wake_budget(args.wake_budget)
-        if args.wake_budget is not None
-        else default_wake_budget(turn_budget)
+    if args.wake_budget is None:
+        return turn_budget, default_wake_budget(turn_budget)
+    return turn_budget, clamp_wake_budget(args.wake_budget)
+
+
+def _warn_native_forced_off(requested: bool, native: bool) -> None:
+    """Warn when ``--native`` was ignored because the env disables it."""
+    if not requested or native:
+        return
+    print(
+        f"[goal] Warning: {NATIVE_CONTINUATION_ENV}=0 — ignoring --native; "
+        "using hooks+wake.",
+        file=sys.stderr,
     )
-    workdir = _resolve_create_workdir(args)
-    native = resolve_native_continuation_flag(args.native)
-    if args.native and not native:
-        print(
-            f"[goal] Warning: {NATIVE_CONTINUATION_ENV}=0 — ignoring --native; "
-            "using hooks+wake.",
-            file=sys.stderr,
-        )
-    # When wake is enabled, create paused then arm then flip to pursuing so a
-    # crash/lock failure cannot leave an unprotected pursuing goal.
-    wake_on = _wake_wanted(native_requested=native)
-    state = GoalState(
-        active=not wake_on,
+
+
+def _build_create_state(
+    args: _CreateArgs,
+    *,
+    turn_budget: int,
+    wake_budget: int,
+    workdir: str,
+    native: bool,
+    wake_on: bool,
+) -> GoalState:
+    """Build the goal written by create. Wake-on goals start paused."""
+    pursuing = not wake_on
+    status = "pursuing" if pursuing else "paused"
+    reason = "" if pursuing else "awaiting wake arm"
+    return GoalState(
+        active=pursuing,
         condition=args.condition,
         validation_command=args.test_cmd,
         created_at=now_iso(),
@@ -201,22 +206,29 @@ def cmd_create(argv: list[str]) -> int:
         wake_budget=wake_budget,
         shell_ok=args.shell_ok,
         workdir=workdir,
-        status="pursuing" if not wake_on else "paused",
-        last_reason="" if not wake_on else "awaiting wake arm",
+        status=status,
+        last_reason=reason,
         last_validation_output="",
         last_validation_exit_code=None,
         last_eval_verdict="",
         native_continuation=native,
     )
-    if args.force:
-        try:
-            wake_disarm(kill_loop=True)
-        except OSError as exc:
-            logger.warning("Could not disarm prior wake before force create: %s", exc)
-    _created, create_exit_code = _create_goal_or_error(state, force=args.force)
-    if create_exit_code is not None:
-        return create_exit_code
 
+
+def _disarm_before_force(force: bool) -> None:
+    """Stop a previous wake loop before ``--force`` overwrites the goal."""
+    if not force:
+        return
+    try:
+        wake_disarm(kill_loop=True)
+    except OSError as exc:
+        logger.warning("Could not disarm prior wake before force create: %s", exc)
+
+
+def _log_created_goal(
+    args: _CreateArgs, turn_budget: int, wake_budget: int, workdir: str
+) -> None:
+    validation = redact_command(args.test_cmd) if args.test_cmd else ""
     logger.info(
         "Created goal condition=%r budget=%s wake_budget=%s shell_ok=%s "
         "workdir=%r validation=%r",
@@ -225,8 +237,41 @@ def cmd_create(argv: list[str]) -> int:
         wake_budget,
         args.shell_ok,
         workdir,
-        redact_command(args.test_cmd) if args.test_cmd else "",
+        validation,
     )
+
+
+def _maybe_log_file_tip() -> None:
+    if os.environ.get("CURSOR_GOAL_LOG_FILE", "").strip():
+        return
+    print(
+        "[goal] Tip: set CURSOR_GOAL_LOG_FILE=1 for durable diagnostics "
+        "while debugging stalls."
+    )
+
+
+def _finish_create(args: _CreateArgs) -> int:
+    """Persist a validated create request and arm wake when required."""
+    turn_budget, wake_budget = _create_budgets(args)
+    workdir = _resolve_create_workdir(args)
+    native = resolve_native_continuation_flag(args.native)
+    _warn_native_forced_off(args.native, native)
+    # When wake is enabled, create paused then arm then flip to pursuing so a
+    # crash/lock failure cannot leave an unprotected pursuing goal.
+    wake_on = _wake_wanted(native_requested=native)
+    state = _build_create_state(
+        args,
+        turn_budget=turn_budget,
+        wake_budget=wake_budget,
+        workdir=workdir,
+        native=native,
+        wake_on=wake_on,
+    )
+    _disarm_before_force(args.force)
+    _created, create_exit_code = _create_goal_or_error(state, force=args.force)
+    if create_exit_code is not None:
+        return create_exit_code
+    _log_created_goal(args, turn_budget, wake_budget, workdir)
     _print_created_goal_summary(
         args, state, turn_budget=turn_budget, wake_budget=wake_budget
     )
@@ -237,12 +282,21 @@ def cmd_create(argv: list[str]) -> int:
     wake_exit_code = _finalize_create_wake_state(wake_on=wake_on)
     if wake_exit_code is not None:
         return wake_exit_code
-    if not os.environ.get("CURSOR_GOAL_LOG_FILE", "").strip():
-        print(
-            "[goal] Tip: set CURSOR_GOAL_LOG_FILE=1 for durable diagnostics "
-            "while debugging stalls."
-        )
+    _maybe_log_file_tip()
     return 0
+
+
+def cmd_create(argv: list[str]) -> int:
+    try:
+        args = _parse_create_argv(argv)
+    except ValueError as exc:
+        print(f"[goal] Error: {exc}", file=sys.stderr)
+        return 1
+    error = _create_request_error(args)
+    if error is not None:
+        print(error, file=sys.stderr)
+        return 1
+    return _finish_create(args)
 
 
 def cmd_pause(_argv: list[str]) -> int:
@@ -373,55 +427,60 @@ def _print_weak_condition_warning(condition: str) -> None:
     print(f"[goal] Warning: {warning}", file=sys.stderr)
 
 
-def cmd_update(argv: list[str]) -> int:
-    """Change the condition in place without a new goal identity."""
+def _update_condition(argv: list[str]) -> tuple[str, str | None]:
+    """Return ``(condition, error)``. *error* is printed to stderr by the caller."""
     unsafe = _refuse_if_data_dir_unsafe()
     if unsafe is not None:
-        print(unsafe, file=sys.stderr)
-        return 1
+        return "", unsafe
     condition = " ".join(argv).strip()
     if not condition:
-        print(
-            '[goal] Error: Usage: cursor-goal manage update "<condition>"',
-            file=sys.stderr,
-        )
-        return 1
+        return "", '[goal] Error: Usage: cursor-goal manage update "<condition>"'
     if len(condition) > MAX_FIELD_CHARS:
-        print(
+        return (
+            "",
             f"[goal] Error: condition exceeds {MAX_FIELD_CHARS} character limit.",
-            file=sys.stderr,
         )
-        return 1
-    try:
-        snapshot_goal(raise_corrupt=True)
-    except CorruptGoalError as exc:
-        print(f"[goal] Error: {exc}", file=sys.stderr)
-        return 1
-    try:
-        state, status = update_goal_condition(condition)
-    except GoalLockTimeoutError as exc:
-        print(f"[goal] Error: {exc}", file=sys.stderr)
-        return 1
-    except ValueError as exc:
-        print(f"[goal] Error: {exc}", file=sys.stderr)
-        return 1
+    return condition, None
+
+
+def _print_goal_line(text: str, *, stderr: bool) -> None:
+    if stderr:
+        print(text, file=sys.stderr)
+        return
+    print(text)
+
+
+def _update_rejection(
+    state: GoalState | None, status: str
+) -> tuple[str, int, bool] | None:
+    """Return ``(message, exit_code, stderr)`` for a terminal update status."""
     if status == "missing":
-        print("[goal] No goal to update. Create one first.")
-        return 1
+        return "[goal] No goal to update. Create one first.", 1, False
     if status == "empty":
-        print("[goal] Error: condition must not be empty.", file=sys.stderr)
-        return 1
+        return "[goal] Error: condition must not be empty.", 1, True
     if status == "not_updatable":
-        print(
+        shown = state.status if state else "?"
+        return (
             "[goal] Cannot update: goal is "
-            f"'{state.status if state else '?'}'. "
+            f"'{shown}'. "
             "Resume or create a new goal.",
-            file=sys.stderr,
+            1,
+            True,
         )
-        return 1
     if status == "unchanged":
-        print("[goal] Condition unchanged.")
-        return 0
+        return "[goal] Condition unchanged.", 0, False
+    if state is None:
+        return "[goal] No goal to update. Create one first.", 1, False
+    return None
+
+
+def _report_update(state: GoalState | None, status: str) -> int:
+    """Print the update outcome and return the process exit code."""
+    rejection = _update_rejection(state, status)
+    if rejection is not None:
+        text, code, stderr = rejection
+        _print_goal_line(text, stderr=stderr)
+        return code
     if state is None:
         print("[goal] No goal to update. Create one first.")
         return 1
@@ -433,18 +492,97 @@ def cmd_update(argv: list[str]) -> int:
     return 0
 
 
-def cmd_blocked(argv: list[str]) -> int:
-    """Record a repeated impasse; block continuation after 3 same-reason turns."""
+def cmd_update(argv: list[str]) -> int:
+    """Change the condition in place without a new goal identity."""
+    condition, error = _update_condition(argv)
+    if error is not None:
+        print(error, file=sys.stderr)
+        return 1
+    try:
+        snapshot_goal(raise_corrupt=True)
+    except CorruptGoalError as exc:
+        print(f"[goal] Error: {exc}", file=sys.stderr)
+        return 1
+    try:
+        state, status = update_goal_condition(condition)
+    except (GoalLockTimeoutError, ValueError) as exc:
+        print(f"[goal] Error: {exc}", file=sys.stderr)
+        return 1
+    return _report_update(state, status)
+
+
+def _blocked_reason(argv: list[str]) -> tuple[str, str | None]:
+    """Return ``(reason, error)``. *error* is printed to stderr by the caller."""
     unsafe = _refuse_if_data_dir_unsafe()
     if unsafe is not None:
-        print(unsafe, file=sys.stderr)
-        return 1
+        return "", unsafe
     reason = " ".join(argv).strip()
     if not reason:
+        return "", '[goal] Error: Usage: cursor-goal manage blocked "<reason>"'
+    return reason, None
+
+
+def _blocked_early_exit(state: GoalState | None, status: str) -> int | None:
+    """Return an exit code when blocked cannot be recorded, else None."""
+    if status == "empty_reason":
+        print("[goal] Error: block reason must not be empty.", file=sys.stderr)
+        return 1
+    if status == "missing":
+        print("[goal] No active goal to mark blocked.")
+        return 1
+    if status == "not_pursuing":
+        shown = state.status if state else "?"
         print(
-            '[goal] Error: Usage: cursor-goal manage blocked "<reason>"',
+            "[goal] Cannot record blocked: goal is " f"'{shown}' (must be pursuing).",
             file=sys.stderr,
         )
+        return 1
+    if state is None:
+        print("[goal] No active goal to mark blocked.")
+        return 1
+    return None
+
+
+def _disarm_after_blocked() -> None:
+    try:
+        wake_disarm(kill_loop=True)
+    except OSError as exc:
+        logger.warning("Could not disarm wake after blocked: %s", exc)
+
+
+def _report_blocked(state: GoalState, status: str) -> int:
+    """Print a blocked or still-pursuing streak and return the exit code."""
+    safe = redact_secrets(state.last_block_reason, max_chars=500)
+    if status != "blocked":
+        print(
+            f"[goal] Block recorded ({state.block_streak}/{BLOCK_STREAK_REQUIRED}): "
+            f"{safe}"
+        )
+        print(
+            "[goal] Same blocker must repeat on "
+            f"{BLOCK_STREAK_REQUIRED} consecutive pursuing turns "
+            "(distinct stop/wake ticks). Status remains pursuing."
+        )
+        return 1
+    _disarm_after_blocked()
+    print(f"[goal] Goal blocked after {state.block_streak} consecutive turns: {safe}")
+    print(
+        "[goal] Auto-continuation stopped. User: /cursor-goal resume after "
+        "resolving the blocker, or /cursor-goal clear."
+    )
+    if state.native_continuation:
+        print(
+            "[goal] Native /goal cannot be paused by the agent. "
+            "User: pause the native goal (CLI Ctrl+C / UI pause)."
+        )
+    return 0
+
+
+def cmd_blocked(argv: list[str]) -> int:
+    """Record a repeated impasse; block continuation after 3 same-reason turns."""
+    reason, error = _blocked_reason(argv)
+    if error is not None:
+        print(error, file=sys.stderr)
         return 1
     try:
         snapshot_goal(raise_corrupt=True)
@@ -453,152 +591,131 @@ def cmd_blocked(argv: list[str]) -> int:
         return 1
     try:
         state, status = record_block_attempt(reason)
-    except GoalLockTimeoutError as exc:
+    except (GoalLockTimeoutError, ValueError) as exc:
         print(f"[goal] Error: {exc}", file=sys.stderr)
         return 1
-    except ValueError as exc:
-        print(f"[goal] Error: {exc}", file=sys.stderr)
-        return 1
-    if status == "empty_reason":
-        print("[goal] Error: block reason must not be empty.", file=sys.stderr)
-        return 1
-    if status == "missing":
-        print("[goal] No active goal to mark blocked.")
-        return 1
-    if status == "not_pursuing":
-        print(
-            "[goal] Cannot record blocked: goal is "
-            f"'{state.status if state else '?'}' (must be pursuing).",
-            file=sys.stderr,
-        )
-        return 1
+    early = _blocked_early_exit(state, status)
+    if early is not None:
+        return early
     if state is None:
         print("[goal] No active goal to mark blocked.")
         return 1
-    if status == "blocked":
-        try:
-            wake_disarm(kill_loop=True)
-        except OSError as exc:
-            logger.warning("Could not disarm wake after blocked: %s", exc)
-        print(
-            f"[goal] Goal blocked after {state.block_streak} consecutive turns: "
-            f"{redact_secrets(state.last_block_reason, max_chars=500)}"
-        )
-        print(
-            "[goal] Auto-continuation stopped. User: /cursor-goal resume after "
-            "resolving the blocker, or /cursor-goal clear."
-        )
-        if state.native_continuation:
-            print(
-                "[goal] Native /goal cannot be paused by the agent. "
-                "User: pause the native goal (CLI Ctrl+C / UI pause)."
-            )
-        return 0
-    print(
-        f"[goal] Block recorded ({state.block_streak}/{BLOCK_STREAK_REQUIRED}): "
-        f"{redact_secrets(state.last_block_reason, max_chars=500)}"
+    return _report_blocked(state, status)
+
+
+def _warn_done_force_flag(force: bool) -> None:
+    if not force:
+        return
+    logger.warning(
+        "manage done --force (recovery bypass — not cryptographic attestation)"
     )
     print(
-        "[goal] Same blocker must repeat on "
-        f"{BLOCK_STREAK_REQUIRED} consecutive pursuing turns "
-        "(distinct stop/wake ticks). Status remains pursuing."
+        "[goal] Warning: --force bypasses maker≠checker protocol "
+        "(not cryptographic attestation).",
+        file=sys.stderr,
     )
+
+
+def _done_missing(_state: GoalState | None) -> None:
+    print("[goal] No active goal to mark done.")
+
+
+def _done_not_pursuing(state: GoalState | None) -> None:
+    print(
+        "[goal] REJECTED: Goal is not pursuing "
+        f"(status={state.status if state else '?'}). "
+        "Resume or create a goal before manage done.",
+        file=sys.stderr,
+    )
+
+
+def _done_rejected(_state: GoalState | None) -> None:
+    print(
+        "[goal] REJECTED: No YES-bound evaluator signal for this cycle.",
+        file=sys.stderr,
+    )
+    print(
+        "[goal] Run: cursor-goal eval parse-result --stdin "
+        '(or parse-result "YES: <reason>") after spawning an evaluator.',
+        file=sys.stderr,
+    )
+    print("[goal] Then retry: cursor-goal manage done", file=sys.stderr)
+
+
+def _done_rejected_audit(_state: GoalState | None) -> None:
+    print(
+        "[goal] REJECTED: No CLEAR remaining-work audit signal for this cycle.",
+        file=sys.stderr,
+    )
+    print(
+        "[goal] Run: cursor-goal eval parse-audit --stdin "
+        "after spawning goal-auditor.",
+        file=sys.stderr,
+    )
+    print("[goal] Then retry: cursor-goal manage done", file=sys.stderr)
+
+
+def _done_rejected_audit_stale(_state: GoalState | None) -> None:
+    print(
+        "[goal] REJECTED: Working tree changed since CLEAR remaining-work "
+        "audit. Spawn goal-auditor again.",
+        file=sys.stderr,
+    )
+    print(
+        "[goal] Run: cursor-goal eval parse-audit --stdin "
+        "after spawning a new goal-auditor on the current tree.",
+        file=sys.stderr,
+    )
+    print("[goal] Then retry: cursor-goal manage done", file=sys.stderr)
+
+
+def _done_rejected_audit_confirm(_state: GoalState | None) -> None:
+    print(
+        "[goal] REJECTED: No confirm-pass CLEAR remaining-work audit "
+        "signal for this cycle. Broad goals require "
+        "eval audit-prompt --confirm then eval parse-audit --confirm.",
+        file=sys.stderr,
+    )
+    print(
+        "[goal] Run: cursor-goal eval parse-audit --confirm --stdin "
+        "after spawning a new goal-auditor with eval audit-prompt "
+        "--confirm.",
+        file=sys.stderr,
+    )
+    print("[goal] Then retry: cursor-goal manage done", file=sys.stderr)
+
+
+_DONE_REJECTIONS: dict[str, Callable[[GoalState | None], None]] = {
+    "missing": _done_missing,
+    "not_pursuing": _done_not_pursuing,
+    "rejected": _done_rejected,
+    "rejected_audit": _done_rejected_audit,
+    "rejected_audit_stale": _done_rejected_audit_stale,
+    "rejected_audit_confirm": _done_rejected_audit_confirm,
+}
+
+
+def _done_rejection_exit(status: str, state: GoalState | None) -> int | None:
+    """Print a done rejection and return 1, or None when *status* can proceed."""
+    printer = _DONE_REJECTIONS.get(status)
+    if printer is None:
+        return None
+    printer(state)
     return 1
 
 
-def cmd_done(argv: list[str]) -> int:
-    unsafe = _refuse_if_data_dir_unsafe()
-    if unsafe is not None:
-        print(unsafe, file=sys.stderr)
-        return 1
-    force = "--force" in argv
-    if force:
-        logger.warning(
-            "manage done --force (recovery bypass — not cryptographic attestation)"
-        )
-        print(
-            "[goal] Warning: --force bypasses maker≠checker protocol "
-            "(not cryptographic attestation).",
-            file=sys.stderr,
-        )
-    try:
-        state, status = mark_goal_achieved(require_signal=not force)
-    except GoalLockTimeoutError as exc:
-        print(f"[goal] Error: {exc}", file=sys.stderr)
-        return 1
-    if status == "missing":
-        print("[goal] No active goal to mark done.")
-        return 1
-    if status == "not_pursuing":
-        print(
-            "[goal] REJECTED: Goal is not pursuing "
-            f"(status={state.status if state else '?'}). "
-            "Resume or create a goal before manage done.",
-            file=sys.stderr,
-        )
-        return 1
-    if status == "rejected":
-        print(
-            "[goal] REJECTED: No YES-bound evaluator signal for this cycle.",
-            file=sys.stderr,
-        )
-        print(
-            "[goal] Run: cursor-goal eval parse-result --stdin "
-            '(or parse-result "YES: <reason>") after spawning an evaluator.',
-            file=sys.stderr,
-        )
-        print("[goal] Then retry: cursor-goal manage done", file=sys.stderr)
-        return 1
-    if status == "rejected_audit":
-        print(
-            "[goal] REJECTED: No CLEAR remaining-work audit signal for this cycle.",
-            file=sys.stderr,
-        )
-        print(
-            "[goal] Run: cursor-goal eval parse-audit --stdin "
-            "after spawning goal-auditor.",
-            file=sys.stderr,
-        )
-        print("[goal] Then retry: cursor-goal manage done", file=sys.stderr)
-        return 1
-    if status == "rejected_audit_stale":
-        print(
-            "[goal] REJECTED: Working tree changed since CLEAR remaining-work "
-            "audit. Spawn goal-auditor again.",
-            file=sys.stderr,
-        )
-        print(
-            "[goal] Run: cursor-goal eval parse-audit --stdin "
-            "after spawning a new goal-auditor on the current tree.",
-            file=sys.stderr,
-        )
-        print("[goal] Then retry: cursor-goal manage done", file=sys.stderr)
-        return 1
-    if status == "rejected_audit_confirm":
-        print(
-            "[goal] REJECTED: No confirm-pass CLEAR remaining-work audit "
-            "signal for this cycle. Broad goals require "
-            "eval audit-prompt --confirm then eval parse-audit --confirm.",
-            file=sys.stderr,
-        )
-        print(
-            "[goal] Run: cursor-goal eval parse-audit --confirm --stdin "
-            "after spawning a new goal-auditor with eval audit-prompt "
-            "--confirm.",
-            file=sys.stderr,
-        )
-        print("[goal] Then retry: cursor-goal manage done", file=sys.stderr)
-        return 1
-    if status == "forced":
-        print(
-            "[goal] --force flag set, proceeding anyway "
-            "(protocol violation — not cryptographic attestation).",
-            file=sys.stderr,
-        )
-        logger.warning("done --force without evaluator signal")
-    if state is None:  # pragma: no cover — mark_goal_achieved returns missing first
-        print("[goal] No active goal to mark done.")
-        return 1
+def _note_forced_done(status: str) -> None:
+    if status != "forced":
+        return
+    print(
+        "[goal] --force flag set, proceeding anyway "
+        "(protocol violation — not cryptographic attestation).",
+        file=sys.stderr,
+    )
+    logger.warning("done --force without evaluator signal")
+
+
+def _finish_achieved(state: GoalState) -> int:
     wake_disarm(kill_loop=True)
     print(
         f"[goal] Goal achieved in {state.turns_used} turns: "
@@ -607,6 +724,28 @@ def cmd_done(argv: list[str]) -> int:
     if state.native_continuation:
         _print_native_continuation_notes(achieved=True)
     return 0
+
+
+def cmd_done(argv: list[str]) -> int:
+    unsafe = _refuse_if_data_dir_unsafe()
+    if unsafe is not None:
+        print(unsafe, file=sys.stderr)
+        return 1
+    force = "--force" in argv
+    _warn_done_force_flag(force)
+    try:
+        state, status = mark_goal_achieved(require_signal=not force)
+    except GoalLockTimeoutError as exc:
+        print(f"[goal] Error: {exc}", file=sys.stderr)
+        return 1
+    rejected = _done_rejection_exit(status, state)
+    if rejected is not None:
+        return rejected
+    _note_forced_done(status)
+    if state is None:  # pragma: no cover — mark_goal_achieved returns missing first
+        print("[goal] No active goal to mark done.")
+        return 1
+    return _finish_achieved(state)
 
 
 def cmd_clear(_argv: list[str]) -> int:
@@ -792,7 +931,7 @@ def cmd_harness_cmd(_argv: list[str]) -> int:
         print(f"[goal] CURSOR_GOAL_HOME: {report['cursor_goal_home']}")
     if report["cursor_plugin_root"]:
         print(f"[goal] CURSOR_PLUGIN_ROOT: {report['cursor_plugin_root']}")
-    if not report["exists"]:
+    if report["exists"] != "true":
         print(
             "[goal] Error: run_goal.py does not exist at the resolved path. "
             "Install the skill (install-goal.sh / install-goal.ps1), enable the "

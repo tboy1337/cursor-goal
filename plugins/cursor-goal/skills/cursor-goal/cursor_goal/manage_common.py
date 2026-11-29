@@ -2,14 +2,7 @@
 
 from __future__ import annotations
 
-from cursor_goal.logging_config import get_logger
-from cursor_goal.state import (
-    refuse_if_acl_harden_failed,
-    refuse_if_data_dir_insecure,
-)
 from cursor_goal.wake import wake_enabled
-
-logger = get_logger("cursor_goal.manage")
 
 
 def wake_wanted(*, native_requested: bool = False) -> bool:
@@ -35,16 +28,3 @@ def print_native_continuation_notes(*, achieved: bool = False) -> None:
         "blocked/budget-limited, the user must pause the native /goal "
         "(CLI Ctrl+C / UI pause)."
     )
-
-
-def refuse_if_data_dir_unsafe() -> str | None:
-    """Return an error message if the data dir is insecure or Windows ACL
-    hardening failed, else ``None``. Mirrors the gate every mutating command
-    in ``stop.py``/``evaluate.py``/``wake.py`` already applies so a failed
-    ACL harden cannot be bypassed just by using ``manage pause``/``resume``/
-    ``done``/``clear`` instead of the hook/eval entry points.
-    """
-    insecure = refuse_if_data_dir_insecure()
-    if insecure is not None:
-        return insecure
-    return refuse_if_acl_harden_failed()

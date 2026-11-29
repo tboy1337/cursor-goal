@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import html
+import math
 import os
 import re
 import shlex
-import subprocess  # nosec B404
+import signal
+import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PosixPath
+from typing import Any
 
 from cursor_goal.logging_config import get_logger
+from cursor_goal.native_path import windows_system_root_file
 from cursor_goal.path_trust import path_has_symlink_or_reparse
 
 logger = get_logger("cursor_goal.validation")
@@ -41,6 +45,12 @@ _SECRETISH = re.compile(
     # npm and GitLab personal-access tokens.
     r"|(?P<npm_tok>npm_[A-Za-z0-9]{20,})"
     r"|(?P<gitlab_tok>glpat-[A-Za-z0-9_-]{16,})"
+    r"|(?P<stripe_tok>(?:sk|rk)_live_[A-Za-z0-9]{16,})"
+    r"|(?P<google_tok>AIza[0-9A-Za-z_\-]{20,})"
+    r"|(?P<hf_tok>hf_[A-Za-z0-9]{20,})"
+    r"|(?P<auth_token>Authorization:\s*(?:Token|Digest))\s+(?P<auth_token_val>\S+)"
+    r"|(?P<x_api>X-Api-Key:\s*)(?P<x_api_val>\S+)"
+    r"|(?P<cookie>(?:Set-Cookie|Cookie):\s*)(?P<cookie_val>[^\r\n]+)"
     # scheme://user:password@host — connection strings and credentialed URLs
     # (username may be empty, e.g. redis://:password@host).
     r"|(?P<url_scheme>[a-z][a-z0-9+.-]{1,15}://)(?P<url_userinfo>[^\s:@/]*:[^\s@/]+)@"
@@ -49,6 +59,10 @@ _SECRETISH = re.compile(
 
 _PEM_BLOCK = re.compile(
     r"-----BEGIN((?:\s+[A-Z0-9]+)*\s+PRIVATE KEY)-----.*?-----END\1-----",
+    re.DOTALL,
+)
+_PEM_TRUNCATED = re.compile(
+    r"-----BEGIN(?:\s+[A-Z0-9]+)*\s+PRIVATE KEY-----.*",
     re.DOTALL,
 )
 
@@ -69,6 +83,12 @@ _SECRETISH_FORMATTERS: dict[str, Callable[[_SecretGroups], str]] = {
     "slack_tok": lambda _g: "<redacted-slack-token>",
     "npm_tok": lambda _g: "<redacted-npm-token>",
     "gitlab_tok": lambda _g: "<redacted-gitlab-token>",
+    "stripe_tok": lambda _g: "<redacted-stripe-token>",
+    "google_tok": lambda _g: "<redacted-google-token>",
+    "hf_tok": lambda _g: "<redacted-hf-token>",
+    "auth_token": lambda g: f"{g['auth_token']} <redacted>",
+    "x_api": lambda g: f"{g['x_api']}<redacted>",
+    "cookie": lambda g: f"{g['cookie']}<redacted>",
     "url_scheme": lambda g: f"{g['url_scheme']}<redacted>@",
 }
 
@@ -104,6 +124,7 @@ def redact_secrets(text: str, *, max_chars: int | None = 4000) -> str:
     """
 
     redacted = _PEM_BLOCK.sub("<redacted-private-key-block>", text)
+    redacted = _PEM_TRUNCATED.sub("<redacted-private-key-block>", redacted)
     redacted = _SECRETISH.sub(_redact_secretish_match, redacted)
     # Also redact common JSON-ish "apiKey":"…" / 'token':'…' forms.
     redacted = re.sub(
@@ -306,9 +327,13 @@ _ENV_ALLOWLIST_EXACT = frozenset(
     }
 )
 
+_ENV_ALLOWLIST_EXACT_UPPER = frozenset(key.upper() for key in _ENV_ALLOWLIST_EXACT)
 _ENV_ALLOWLIST_PREFIXES = (
     "CURSOR_GOAL_",
     "LC_",
+)
+_ENV_ALLOWLIST_PREFIXES_UPPER = tuple(
+    prefix.upper() for prefix in _ENV_ALLOWLIST_PREFIXES
 )
 
 # Privilege / safety toggles must not reach validation children (nested harness).
@@ -347,6 +372,39 @@ def _pinned_windows_comspec(env_in: dict[str, str]) -> str | None:
     return ambient or None
 
 
+def _env_allow_exact(key: str, *, windows: bool) -> bool:
+    """Return True when *key* is an exact allowlisted environment name."""
+    if windows:
+        return key.upper() in _ENV_ALLOWLIST_EXACT_UPPER
+    return key in _ENV_ALLOWLIST_EXACT
+
+
+def _env_allow_prefix(key: str, *, windows: bool) -> bool:
+    """Return True when *key* matches an allowlisted environment prefix."""
+    if windows:
+        return key.upper().startswith(_ENV_ALLOWLIST_PREFIXES_UPPER)
+    return key.startswith(_ENV_ALLOWLIST_PREFIXES)
+
+
+def _keep_validation_env_key(key: str, *, windows: bool) -> bool:
+    """Return True when a validation child should inherit *key*."""
+    if _env_allow_exact(key, windows=windows):
+        # Skip ambient COMSPEC — pin below on Windows.
+        return key.upper() != "COMSPEC"
+    if not _env_allow_prefix(key, windows=windows):
+        return False
+    return key.upper() not in _CURSOR_GOAL_CHILD_DROP
+
+
+def _pin_windows_comspec(out: dict[str, str], env_in: dict[str, str]) -> None:
+    """Pin COMSPEC to System32 cmd.exe when that file exists."""
+    if os.name != "nt":
+        return
+    pinned = _pinned_windows_comspec(dict(env_in))
+    if pinned:
+        out["COMSPEC"] = pinned
+
+
 def scrubbed_validation_env(
     source: dict[str, str] | None = None,
 ) -> dict[str, str]:
@@ -360,23 +418,13 @@ def scrubbed_validation_env(
     On Windows, pins ``COMSPEC`` to ``%SystemRoot%\\System32\\cmd.exe`` when that
     file exists so a poisoned ambient ``COMSPEC`` cannot redirect shell mode.
     """
-    env_in = os.environ if source is None else source
+    env_in = dict(os.environ if source is None else source)
     out: dict[str, str] = {}
+    windows = os.name == "nt"
     for key, value in env_in.items():
-        if key in _ENV_ALLOWLIST_EXACT:
-            # Skip ambient COMSPEC — pin below on Windows.
-            if key.upper() == "COMSPEC":
-                continue
+        if _keep_validation_env_key(key, windows=windows):
             out[key] = value
-            continue
-        if key.startswith(_ENV_ALLOWLIST_PREFIXES):
-            if key.upper() in _CURSOR_GOAL_CHILD_DROP:
-                continue
-            out[key] = value
-    if os.name == "nt":
-        pinned = _pinned_windows_comspec(dict(env_in))
-        if pinned:
-            out["COMSPEC"] = pinned
+    _pin_windows_comspec(out, env_in)
     return out
 
 
@@ -439,6 +487,14 @@ def resolve_validation_timeout_sec() -> float:
             DEFAULT_TIMEOUT_SEC,
         )
         return float(DEFAULT_TIMEOUT_SEC)
+    if not math.isfinite(value):
+        logger.warning(
+            "Non-finite %s=%r; using default %s",
+            VALIDATE_TIMEOUT_ENV,
+            raw,
+            DEFAULT_TIMEOUT_SEC,
+        )
+        return float(DEFAULT_TIMEOUT_SEC)
     if value < MIN_TIMEOUT_SEC:
         logger.warning(
             "%s=%s below min %s; clamping",
@@ -456,6 +512,249 @@ def resolve_validation_timeout_sec() -> float:
         )
         return float(MAX_TIMEOUT_SEC)
     return value
+
+
+@dataclass(frozen=True)
+class _ValidationPlan:
+    """How :func:`run_validation` will spawn a non-empty command."""
+
+    mode: str
+    run_args: str | list[str]
+    use_shell: bool
+
+
+def _empty_validation(stripped: str) -> ValidationResult | None:
+    """Refuse a blank command. Return None when there is something to run."""
+    if stripped:
+        return None
+    logger.warning("Validation refused: empty/whitespace command")
+    return ValidationResult(
+        exit_code=1,
+        output="[goal-eval] Error: empty validation command",
+    )
+
+
+def _shell_refusal(*, shell_ok: bool) -> ValidationResult | None:
+    """Refuse shell metacharacters when shell mode is not allowed."""
+    if shell_allowed_for_goal(shell_ok=shell_ok):
+        return None
+    reason = (
+        "CURSOR_GOAL_DENY_SHELL is set"
+        if deny_shell_enabled()
+        else "goal shell_ok=false (--deny-shell)"
+    )
+    logger.warning("Validation refused: shell metacharacters with %s", reason)
+    return ValidationResult(
+        exit_code=1,
+        output=(
+            "[goal-eval] Error: validation command requires a shell, but "
+            f"{reason}. Use a simple argv command or allow shell mode."
+        ),
+    )
+
+
+def _plan_validation(
+    stripped: str, *, shell_ok: bool
+) -> _ValidationPlan | ValidationResult:
+    """Choose argv mode, or shell mode, or a refusal result."""
+    argv = try_split_argv(stripped)
+    if argv is not None:
+        return _ValidationPlan(mode="argv", run_args=argv, use_shell=False)
+    refused = _shell_refusal(shell_ok=shell_ok)
+    if refused is not None:
+        return refused
+    logger.warning(
+        "Validation using shell=True via COMSPEC/sh "
+        "(metacharacters or unsplittable; trusted-user goal.json only) "
+        "len=%s cmd=%r",
+        len(stripped),
+        redact_command(stripped),
+    )
+    return _ValidationPlan(mode="shell", run_args=stripped, use_shell=True)
+
+
+def _log_validation_secrets(command: str) -> None:
+    """Debug-log the raw command only when secret logging is explicitly on."""
+    enabled = os.environ.get("CURSOR_GOAL_LOG_SECRETS", "").strip().lower()
+    if enabled not in {"1", "true", "yes", "on"}:
+        return
+    logger.debug("Validation full command (secrets enabled): %r", command)
+
+
+def _refuse_reparse_cwd(cwd: str | None) -> ValidationResult | None:
+    """Refuse a symlink, junction, or reparse-point working directory."""
+    if not cwd:
+        return None
+    if not path_has_symlink_or_reparse(Path(cwd)):
+        return None
+    logger.warning(
+        "Validation refused: cwd is a symlink/junction/reparse: %s",
+        cwd,
+    )
+    return ValidationResult(
+        exit_code=1,
+        output=(
+            "[goal-eval] Error: validation cwd must not be a symlink, "
+            f"junction, or reparse point: {cwd}"
+        ),
+    )
+
+
+def _validation_timeout_result(
+    exc: subprocess.TimeoutExpired, timeout_sec: float
+) -> ValidationResult:
+    """Build the timed-out validation result from *exc*."""
+    out = _stream_to_text(exc.stdout) + _stream_to_text(exc.stderr)
+    logger.warning("Validation timed out after %ss", timeout_sec)
+    return ValidationResult(
+        exit_code=124,
+        output=redact_secrets(out, max_chars=4000),
+        timed_out=True,
+    )
+
+
+def _validation_spawn_kwargs() -> dict[str, int | bool]:
+    """Put the child in its own process group so a timeout can kill the tree."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _refuse_bat_shim(plan: _ValidationPlan) -> ValidationResult | None:
+    """Refuse a direct ``.cmd``/``.bat`` argv (Windows BatBadBut)."""
+    if plan.use_shell or not isinstance(plan.run_args, list) or not plan.run_args:
+        return None
+    executable = str(plan.run_args[0])
+    if not executable.lower().endswith((".cmd", ".bat")):
+        return None
+    logger.warning("Refusing direct cmd/bat validation shim: %s", executable)
+    return ValidationResult(
+        exit_code=1,
+        output=(
+            "[goal-eval] Error: refusing to launch a .cmd or .bat shim directly. "
+            "Use a .exe or an explicit shell command with --allow-shell."
+        ),
+    )
+
+
+def _taskkill_validation_tree(pid: int) -> bool:
+    """Return True when Windows taskkill reaped *pid* and its children."""
+    taskkill = windows_system_root_file("System32", "taskkill.exe")
+    if taskkill is None:
+        return False
+    try:
+        completed = subprocess.run(  # nosec B603
+            [str(taskkill), "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("validation taskkill failed pid=%s: %s", pid, exc)
+        return False
+    if completed.returncode == 0:
+        return True
+    logger.warning("validation taskkill exit=%s pid=%s", completed.returncode, pid)
+    return False
+
+
+def _kill_validation_tree(proc: subprocess.Popen[str]) -> None:
+    """Kill *proc* and its children after a timeout."""
+    pid = proc.pid
+    if not pid:
+        return
+    if os.name == "nt" and _taskkill_validation_tree(pid):
+        return
+    killpg = getattr(os, "killpg", None)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if callable(killpg) and isinstance(sigkill, int):
+        try:
+            killpg(pid, sigkill)  # pylint: disable=not-callable
+            return
+        except OSError as exc:
+            logger.debug("validation killpg failed pid=%s: %s", pid, exc)
+    try:
+        proc.kill()
+    except OSError as exc:
+        logger.debug("validation process kill failed pid=%s: %s", pid, exc)
+
+
+def _subprocess_run(
+    args: str | list[str], **kwargs: Any
+) -> subprocess.CompletedProcess[str]:
+    """Run *args* in its own process group and kill that group on timeout."""
+    timeout = kwargs.pop("timeout", None)
+    kwargs.pop("check", None)
+    if kwargs.pop("capture_output", False):
+        kwargs["stdout"] = subprocess.PIPE
+        kwargs["stderr"] = subprocess.PIPE
+    # Own process group: not a `with` so a timeout can kill the tree first.
+    proc: subprocess.Popen[str] = (
+        subprocess.Popen(  # pylint: disable=consider-using-with  # nosec B603
+            args, **kwargs
+        )
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill_validation_tree(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+            stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+        raise subprocess.TimeoutExpired(
+            args, float(timeout or 0), output=stdout, stderr=stderr
+        ) from exc
+    code = proc.returncode if proc.returncode is not None else 1
+    return subprocess.CompletedProcess(args, code, stdout, stderr)
+
+
+def _execute_validation(
+    plan: _ValidationPlan,
+    *,
+    timeout_sec: float,
+    cwd: str | None,
+    env: dict[str, str],
+) -> ValidationResult:
+    """Spawn *plan* and map timeout / OSError onto validation results."""
+    refused = _refuse_bat_shim(plan)
+    if refused is not None:
+        return refused
+    try:
+        completed = _subprocess_run(
+            plan.run_args,
+            shell=plan.use_shell,  # nosec B604
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            cwd=cwd,
+            env=env,
+            check=False,
+            **_validation_spawn_kwargs(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        return _validation_timeout_result(exc, timeout_sec)
+    except OSError as exc:
+        logger.error("Validation OSError: %s", exc)
+        return ValidationResult(
+            exit_code=127,
+            output=f"[goal-eval] Error: could not run validation command: {exc}",
+        )
+
+    combined = (completed.stdout or "") + (completed.stderr or "")
+    logger.info(
+        "Validation exit=%s bytes=%s mode=%s",
+        completed.returncode,
+        len(combined),
+        plan.mode,
+    )
+    return ValidationResult(
+        exit_code=completed.returncode,
+        output=redact_secrets(combined, max_chars=4000),
+    )
 
 
 def run_validation(
@@ -476,102 +775,24 @@ def run_validation(
     Shell mode is intentional but risky if an attacker controls goal.json.
     """
     stripped = command.strip()
-    if not stripped:
-        logger.warning("Validation refused: empty/whitespace command")
-        return ValidationResult(
-            exit_code=1,
-            output="[goal-eval] Error: empty validation command",
-        )
-    if timeout_sec is None:
-        timeout_sec = resolve_validation_timeout_sec()
-
-    argv = try_split_argv(stripped)
+    empty = _empty_validation(stripped)
+    if empty is not None:
+        return empty
+    timeout = resolve_validation_timeout_sec() if timeout_sec is None else timeout_sec
+    # Built before the shell-refusal return so COMSPEC pinning still runs.
     env = scrubbed_validation_env()
-    if argv is not None:
-        mode = "argv"
-        run_args: str | list[str] = argv
-        use_shell = False
-    else:
-        if not shell_allowed_for_goal(shell_ok=shell_ok):
-            reason = (
-                "CURSOR_GOAL_DENY_SHELL is set"
-                if deny_shell_enabled()
-                else "goal shell_ok=false (--deny-shell)"
-            )
-            logger.warning("Validation refused: shell metacharacters with %s", reason)
-            return ValidationResult(
-                exit_code=1,
-                output=(
-                    "[goal-eval] Error: validation command requires a shell, but "
-                    f"{reason}. Use a simple argv command or allow shell mode."
-                ),
-            )
-        mode = "shell"
-        run_args = stripped
-        use_shell = True
-        logger.warning(
-            "Validation using shell=True via COMSPEC/sh "
-            "(metacharacters or unsplittable; trusted-user goal.json only) "
-            "len=%s cmd=%r",
-            len(stripped),
-            redact_command(stripped),
-        )
-    command = stripped
-
+    planned = _plan_validation(stripped, shell_ok=shell_ok)
+    if isinstance(planned, ValidationResult):
+        return planned
     logger.info(
         "Running validation mode=%s timeout=%s len=%s cmd=%r",
-        mode,
-        timeout_sec,
-        len(command),
-        redact_command(command),
+        planned.mode,
+        timeout,
+        len(stripped),
+        redact_command(stripped),
     )
-    if os.environ.get("CURSOR_GOAL_LOG_SECRETS", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
-        logger.debug("Validation full command (secrets enabled): %r", command)
-
-    if cwd:
-        cwd_path = Path(cwd)
-        if path_has_symlink_or_reparse(cwd_path):
-            logger.warning(
-                "Validation refused: cwd is a symlink/junction/reparse: %s",
-                cwd,
-            )
-            return ValidationResult(
-                exit_code=1,
-                output=(
-                    "[goal-eval] Error: validation cwd must not be a symlink, "
-                    f"junction, or reparse point: {cwd}"
-                ),
-            )
-
-    try:
-        completed = subprocess.run(
-            run_args,
-            shell=use_shell,  # nosec B602
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            cwd=cwd,
-            env=env,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        out = _stream_to_text(exc.stdout) + _stream_to_text(exc.stderr)
-        logger.warning("Validation timed out after %ss", timeout_sec)
-        return ValidationResult(exit_code=124, output=out[-4000:], timed_out=True)
-    except OSError as exc:
-        logger.error("Validation OSError: %s", exc)
-        return ValidationResult(
-            exit_code=127,
-            output=f"[goal-eval] Error: could not run validation command: {exc}",
-        )
-
-    combined = (completed.stdout or "") + (completed.stderr or "")
-    logger.info(
-        "Validation exit=%s bytes=%s mode=%s", completed.returncode, len(combined), mode
-    )
-    return ValidationResult(exit_code=completed.returncode, output=combined[-4000:])
+    _log_validation_secrets(stripped)
+    blocked = _refuse_reparse_cwd(cwd)
+    if blocked is not None:
+        return blocked
+    return _execute_validation(planned, timeout_sec=timeout, cwd=cwd, env=env)

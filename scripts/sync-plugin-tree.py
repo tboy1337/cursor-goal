@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# pylint: disable=invalid-name
 """Sync plugins/cursor-goal from installer sources of truth.
 
 Source of truth:
@@ -69,20 +70,17 @@ def write_plugin(root: Path) -> Path:
     agents_src = root / ".cursor" / "agents"
     pkg_src = root / "src" / "cursor_goal"
 
-    skills_parent = plugin_root / "skills"
-    leftover_skill = skills_parent / "goal"
-    if leftover_skill.exists():
-        shutil.rmtree(leftover_skill)
-    skill_dest = skills_parent / "cursor-goal"
+    if plugin_root.exists():
+        shutil.rmtree(plugin_root)
+    skill_dest = plugin_root / "skills" / "cursor-goal"
     agents_dest = plugin_root / "agents"
     hooks_dest = plugin_root / "hooks"
     manifest_dir = plugin_root / ".cursor-plugin"
-
     _clear_dir(skill_dest)
     (skill_dest / "scripts").mkdir(parents=True, exist_ok=True)
-    agents_dest.mkdir(parents=True, exist_ok=True)
-    hooks_dest.mkdir(parents=True, exist_ok=True)
-    manifest_dir.mkdir(parents=True, exist_ok=True)
+    _clear_dir(agents_dest)
+    _clear_dir(hooks_dest)
+    _clear_dir(manifest_dir)
 
     shutil.copy2(skill_src / "SKILL.md", skill_dest / "SKILL.md")
     for script_name in (
@@ -184,12 +182,15 @@ def write_plugin(root: Path) -> Path:
     )
 
     market_dir = root / ".cursor-plugin"
-    market_dir.mkdir(parents=True, exist_ok=True)
+    _clear_dir(market_dir)
     marketplace = {
         "name": "cursor-goal-marketplace",
         "owner": {"name": "tboy1337"},
         "metadata": {
-            "description": "Codex-style /cursor-goal harness (uses native CreateGoal/UpdateGoal when available)",
+            "description": (
+                "Codex-style /cursor-goal harness "
+                "(uses native CreateGoal/UpdateGoal when available)"
+            ),
             "version": version,
             "pluginRoot": "plugins",
         },
@@ -228,7 +229,9 @@ def write_plugin(root: Path) -> Path:
         "from a full clone or GitHub Release.\n\n"
         f"Version: **{version}** (AGPL-3.0-only). License text ships as "
         "`COPYING` in this plugin tree. Teams/AGPL notes:\n"
-        "[docs/teams-agpl.md](https://github.com/tboy1337/cursor-goal/blob/main/docs/teams-agpl.md).\n\n"
+        "[docs/teams-agpl.md]("
+        + "https://github.com/tboy1337/cursor-goal/blob/main/docs/teams-agpl.md"
+        + ").\n\n"
         "## Windows marketplace expectations\n\n"
         "Marketplace stop hooks register both `stop_hook.cmd` (Windows) and "
         '`python3 -u "…/stop_hook.py"` (Unix). On each OS one entry typically '
@@ -255,7 +258,7 @@ def write_plugin(root: Path) -> Path:
         "(`scripts/`, its parent skill dir, or the repo's `src/` in a source "
         "checkout) — the classic `~/.cursor/skills/cursor-goal` install path does not "
         "depend on `CURSOR_PLUGIN_ROOT` at all.\n\n"
-        "Set `CURSOR_GOAL_PYTHON` to an **absolute** Python 3.12+ path on "
+        "Set `CURSOR_GOAL_PYTHON` to an **absolute** Python 3.11+ path on "
         "Windows Teams installs — `manage doctor` **FAIL**s when marketplace "
         "hooks are detected without it (PATH fallback is fragile and not "
         "treated as success). Individuals should prefer classic "
@@ -274,40 +277,15 @@ def write_plugin(root: Path) -> Path:
     return plugin_root
 
 
-def _files_to_compare(plugin_root: Path) -> list[Path]:
-    """Return critical single-file paths under the plugin root."""
-    paths: list[Path] = []
-    for pattern in (
-        "skills/cursor-goal/SKILL.md",
-        "skills/cursor-goal/scripts/run_goal.py",
-        "skills/cursor-goal/scripts/stop_hook.py",
-        "skills/cursor-goal/scripts/stop_hook.cmd",
-        "skills/cursor-goal/scripts/wake_loop.cmd",
-        "skills/cursor-goal/scripts/wake_loop.sh",
-        "skills/cursor-goal/VERSION",
-        "agents/goalKeeper.md",
-        "agents/goal-evaluator.md",
-        "agents/goal-auditor.md",
-        "hooks/hooks.json",
-        ".cursor-plugin/plugin.json",
-        "README.md",
-        "COPYING",
-    ):
-        paths.append(plugin_root / pattern)
-    return paths
-
-
-def _iter_vendored_files(pkg_root: Path) -> list[Path]:
-    """List files under the vendored cursor_goal package (skip __pycache__)."""
-    if not pkg_root.is_dir():
-        return []
-    files: list[Path] = []
-    for path in sorted(pkg_root.rglob("*")):
-        if not path.is_file():
+def _iter_tree_files(root: Path) -> dict[str, Path]:
+    """Map relative POSIX paths to files, skipping ``__pycache__``."""
+    files: dict[str, Path] = {}
+    if not root.is_dir():
+        return files
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or "__pycache__" in path.parts:
             continue
-        if "__pycache__" in path.parts:
-            continue
-        files.append(path)
+        files[path.relative_to(root).as_posix()] = path
     return files
 
 
@@ -339,82 +317,82 @@ def _compare_file(left: Path, right: Path, rel_key: Path) -> str | None:
     return None
 
 
+def _stage_cursor_sources(root: Path, fake: Path) -> None:
+    """Copy only the skill and agent trees the plugin is generated from."""
+    skill_src = root / ".cursor" / "skills" / "cursor-goal"
+    agents_src = root / ".cursor" / "agents"
+    shutil.copytree(skill_src, fake / ".cursor" / "skills" / "cursor-goal")
+    shutil.copytree(agents_src, fake / ".cursor" / "agents")
+
+
+def _stage_plugin_tree(root: Path, fake: Path) -> None:
+    """Copy sources into *fake* and regenerate the plugin tree there."""
+    (fake / "src").mkdir()
+    shutil.copytree(root / "src" / "cursor_goal", fake / "src" / "cursor_goal")
+    _stage_cursor_sources(root, fake)
+    copying = root / "COPYING"
+    if copying.is_file():
+        shutil.copy2(copying, fake / "COPYING")
+    write_plugin(fake)
+
+
+def _compare_tree(
+    expected: Path, actual: Path, prefix: str, mismatches: list[str]
+) -> None:
+    """Compare every file under *expected* with *actual*, including strays."""
+    expected_files = _iter_tree_files(expected)
+    actual_files = _iter_tree_files(actual)
+    for rel, left in expected_files.items():
+        key = f"{prefix}{rel}" if prefix else rel
+        right = actual_files.get(rel)
+        if right is None:
+            mismatches.append(f"missing: {key}")
+            continue
+        label = _compare_file(left, right, Path(key))
+        if label is not None:
+            mismatches.append(label)
+    for rel in sorted(set(actual_files) - set(expected_files)):
+        key = f"{prefix}{rel}" if prefix else rel
+        mismatches.append(f"extra: {key}")
+
+
+def _append_layout_mismatches(plugin_root: Path, mismatches: list[str]) -> None:
+    """Flag the pre-v5 ``skills/goal`` directory even when it contains no files."""
+    if (plugin_root / "skills" / "goal").exists():
+        mismatches.append("leftover: skills/goal (must be skills/cursor-goal)")
+
+
+def _print_plugin_mismatches(mismatches: list[str]) -> None:
+    """Print a plugin-tree drift report to stderr."""
+    print("plugin tree out of sync:", file=sys.stderr)
+    for item in mismatches:
+        print(f"  - {item}", file=sys.stderr)
+    print("Run: python scripts/sync-plugin-tree.py", file=sys.stderr)
+
+
 def check_plugin(root: Path) -> int:
-    """Rebuild into a temp tree and compare critical files + vendored package."""
+    """Rebuild into a temp tree and compare the full plugin and marketplace trees."""
     version = package_version(root)
     plugin_root = root / "plugins" / PLUGIN_NAME
     if not plugin_root.is_dir():
         print("plugins/cursor-goal missing; run sync-plugin-tree.py", file=sys.stderr)
         return 1
-    market = root / ".cursor-plugin" / "marketplace.json"
-    if not market.is_file():
+    market_dir = root / ".cursor-plugin"
+    if not (market_dir / "marketplace.json").is_file():
         print("marketplace.json missing", file=sys.stderr)
         return 1
 
     with tempfile.TemporaryDirectory(prefix="cg-plugin-check-") as tmp:
-        # Write into a fake root that mirrors layout.
         fake = Path(tmp)
-        (fake / "src").mkdir()
-        shutil.copytree(root / "src" / "cursor_goal", fake / "src" / "cursor_goal")
-        shutil.copytree(root / ".cursor", fake / ".cursor")
-        copying = root / "COPYING"
-        if copying.is_file():
-            shutil.copy2(copying, fake / "COPYING")
-        write_plugin(fake)
-        expected = fake / "plugins" / PLUGIN_NAME
+        _stage_plugin_tree(root, fake)
         mismatches: list[str] = []
-        for rel in _files_to_compare(expected):
-            rel_key = rel.relative_to(expected)
-            left = expected / rel_key
-            right = plugin_root / rel_key
-            label = _compare_file(left, right, rel_key)
-            if label is not None:
-                mismatches.append(label)
-
-        expected_pkg = expected / "skills" / "cursor-goal" / "cursor_goal"
-        actual_pkg = plugin_root / "skills" / "cursor-goal" / "cursor_goal"
-        expected_files = {
-            p.relative_to(expected_pkg).as_posix(): p
-            for p in _iter_vendored_files(expected_pkg)
-        }
-        actual_files = {
-            p.relative_to(actual_pkg).as_posix(): p
-            for p in _iter_vendored_files(actual_pkg)
-        }
-        for rel_posix, left in expected_files.items():
-            right = actual_files.get(rel_posix)
-            if right is None:
-                mismatches.append(
-                    f"missing: skills/cursor-goal/cursor_goal/{rel_posix}"
-                )
-                continue
-            label = _compare_file(
-                left, right, Path("skills/cursor-goal/cursor_goal") / rel_posix
-            )
-            if label is not None:
-                mismatches.append(label)
-        for rel_posix in sorted(set(actual_files) - set(expected_files)):
-            mismatches.append(f"extra: skills/cursor-goal/cursor_goal/{rel_posix}")
-
-        market_data = json.loads(market.read_text(encoding="utf-8"))
-        if market_data.get("metadata", {}).get("version") != version:
-            mismatches.append("marketplace metadata.version drift")
-        plugins = market_data.get("plugins") or []
-        if not plugins or plugins[0].get("version") != version:
-            mismatches.append("marketplace plugin version drift")
-        pkg = json.loads(
-            (plugin_root / ".cursor-plugin" / "plugin.json").read_text(encoding="utf-8")
+        _compare_tree(fake / "plugins" / PLUGIN_NAME, plugin_root, "", mismatches)
+        _compare_tree(
+            fake / ".cursor-plugin", market_dir, ".cursor-plugin/", mismatches
         )
-        if pkg.get("version") != version:
-            mismatches.append("plugin.json version drift")
-        leftover_skill = plugin_root / "skills" / "goal"
-        if leftover_skill.exists():
-            mismatches.append("leftover: skills/goal (must be skills/cursor-goal)")
+        _append_layout_mismatches(plugin_root, mismatches)
         if mismatches:
-            print("plugin tree out of sync:", file=sys.stderr)
-            for item in mismatches:
-                print(f"  - {item}", file=sys.stderr)
-            print("Run: python scripts/sync-plugin-tree.py", file=sys.stderr)
+            _print_plugin_mismatches(mismatches)
             return 1
     print(f"plugin tree OK (version {version})")
     return 0

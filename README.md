@@ -1,7 +1,7 @@
 # cursor-goal
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](COPYING)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Coverage ≥95%](https://img.shields.io/badge/coverage-%E2%89%A595%25-brightgreen.svg)](scripts/check_coverage_metrics.py)
 [![Cursor IDE](https://img.shields.io/badge/Cursor-IDE-black.svg)](https://cursor.com)
 
@@ -17,7 +17,7 @@ This skill uses Cursor's native `CreateGoal` / `UpdateGoal` tools automatically 
 
 ## Requirements
 
-- Python 3.12+
+- Python 3.11+
 - Cursor IDE 1.7+
 
 ## Install
@@ -47,7 +47,7 @@ After a successful install:
 1. Restart Cursor (or reload hooks) so `hooks.json` takes effect.
 2. In Agent chat: `/cursor-goal <verifiable condition>`.
 
-The installer already ran `manage doctor`. If it printed `Doctor: OK` and exited 0, you are done. Re-run doctor only when diagnosing stalls ([docs/troubleshooting.md](docs/troubleshooting.md)).
+The installer already ran `manage doctor`. `Doctor: OK` and `Doctor: OK (with warnings)` both exit 0; read warning lines before you rely on the install. `Doctor: FAILED` exits 1. Re-run doctor when diagnosing stalls ([docs/troubleshooting.md](docs/troubleshooting.md)).
 
 Uninstall with `./scripts/uninstall-goal.sh` or `.\scripts\uninstall-goal.ps1` (`--purge-data` / `-PurgeData` also removes `~/.cursor-goal`).
 
@@ -90,7 +90,7 @@ Limits and Windows hook notes: [docs/known-limitations.md](docs/known-limitation
 An agent normally drives this through the skill. The same loop by hand:
 
 ```bash
-RUN="python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py"
+RUN="python3 -u $HOME/.cursor/skills/cursor-goal/scripts/run_goal.py"
 
 $RUN manage create "a file named ok.txt exists" \
   --test "python3 -c \"exit(0 if __import__('os').path.exists('ok.txt') else 1)\"" \
@@ -164,10 +164,10 @@ $env:CURSOR_GOAL_EVAL_MODEL = 'gpt-5.3-codex'
 ```bash
 pip install -e ".[dev]"
 python3 scripts/verify.py            # Windows: py scripts/verify.py
-python3 scripts/verify.py --fix      # isort/black, then verify
+python3 scripts/verify.py --fix      # format first, then the full ship gate
 ```
 
-`verify.py` is the local ship gate: isort/black/pyproject-fmt, mypy, pylint, complexipy, bandit, pip-audit, version-sync, plugin-tree-sync, pytest (coverage ≥95% statement/branch/function/combined), wake-smoke, ShellCheck, install-smoke, and on Windows PSScriptAnalyzer/Pester. `pytest tests` alone is not enough. IDE regression material lives in [`testing/`](testing/README.md).
+`verify.py` is the local ship gate: isort/black/pyproject-fmt, mypy, pylint, complexipy, bandit, pip-audit, version-sync, plugin-tree-sync, pytest (coverage ≥95% statement/branch/function/combined), wake-smoke, blinter, ShellCheck, install-smoke, and on Windows PSScriptAnalyzer/Pester. `pytest tests` alone is not enough. IDE regression material lives in [`testing/`](testing/README.md).
 
 ## License
 

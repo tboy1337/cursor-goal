@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from cursor_goal.parse import parse_raw
+from cursor_goal.parse import _merge_condition_warning, parse_raw
 from tests.conftest import run_cli
 
 
@@ -50,12 +50,19 @@ def test_parse_explicit_test_keeps_shell_chains() -> None:
     assert "warning" not in result
 
 
-def test_truncate_shell_chain_helper() -> None:
-    from cursor_goal.parse import _truncate_shell_chain
+def test_extract_bool_flags_force() -> None:
+    from cursor_goal.parse import _extract_bool_flags
 
-    assert _truncate_shell_chain("npm test && npm run lint") == "npm test"
-    assert _truncate_shell_chain("a | b") == "a"
-    assert _truncate_shell_chain("plain") == "plain"
+    allow_shell, force, remaining = _extract_bool_flags("ship it --force")
+    assert allow_shell is None
+    assert force is True
+    assert "ship it" in remaining
+
+
+def test_merge_condition_warning_appends_weak_phrase() -> None:
+    merged = _merge_condition_warning("already noted", "make progress")
+    assert merged is not None
+    assert merged.startswith("already noted;")
 
 
 def test_parse_budget_hint() -> None:

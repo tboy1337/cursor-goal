@@ -6,6 +6,7 @@ import io
 import json
 import sys
 from contextlib import redirect_stdout
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1013,3 +1014,144 @@ def test_subagent_stop_still_followups_when_native(goal_home: Path) -> None:
         {"subagent_type": "goal-auditor", "status": "completed"}
     )
     assert "eval parse-audit" in auditor["followup_message"]
+
+
+def test_stop_then_subagent_stop_lifecycle(goal_home: Path) -> None:
+    """stop charges a turn; auditor then evaluator follow up without charging."""
+    assert run_cli("manage", "create", "lifecycle goal", "--budget", "5")[0] == 0
+    code, stop_payload = _run_stop(
+        {"status": "completed", "loop_count": 0, "generation_id": "life-stop-1"}
+    )
+    assert code == 0
+    assert "[GOAL]" in stop_payload["followup_message"]
+    assert load_goal_json(goal_home)["turns_used"] == 1
+
+    code, audit_payload = _run_stop(
+        {
+            "subagent_type": "goal-auditor",
+            "status": "completed",
+            "generation_id": "life-audit-1",
+        }
+    )
+    assert code == 0
+    assert "parse-audit" in audit_payload["followup_message"]
+    assert load_goal_json(goal_home)["turns_used"] == 1
+
+    code, eval_payload = _run_stop(
+        {
+            "subagent_type": "goal-evaluator",
+            "status": "completed",
+            "generation_id": "life-eval-1",
+        }
+    )
+    assert code == 0
+    assert "parse-result" in eval_payload["followup_message"]
+    assert load_goal_json(goal_home)["turns_used"] == 1
+    assert load_goal_json(goal_home)["status"] == "pursuing"
+
+    code, second = _run_stop(
+        {"status": "completed", "loop_count": 1, "generation_id": "life-stop-2"}
+    )
+    assert code == 0
+    assert "[GOAL]" in second["followup_message"]
+    assert load_goal_json(goal_home)["turns_used"] == 2
+
+
+def test_corrupt_goal_json_recovery(goal_home: Path) -> None:
+    """Corrupt goal.json is quarantined by stop, pause, and done."""
+    assert run_cli("manage", "create", "corrupt me")[0] == 0
+    (goal_home / "goal.json").write_text("{not-json", encoding="utf-8")
+    code, payload = _run_stop(
+        {"status": "completed", "loop_count": 0, "generation_id": "corrupt-stop"}
+    )
+    assert code == 0
+    assert payload == {}
+    assert not (goal_home / "goal.json").is_file()
+    assert list(goal_home.glob("goal.json.corrupt.*"))
+
+    (goal_home / "goal.json").write_text("{still-bad", encoding="utf-8")
+    pause_code, pause_out, pause_err = run_cli("manage", "pause")
+    assert pause_code == 1
+    assert "corrupt" in (pause_out + pause_err).lower()
+    assert not (goal_home / "goal.json").is_file()
+
+    (goal_home / "goal.json").write_text("{done-bad", encoding="utf-8")
+    done_code, done_out, done_err = run_cli("manage", "done", "--force")
+    assert done_code == 1
+    assert "No active goal to mark done." in (done_out + done_err)
+    assert not (goal_home / "goal.json").is_file()
+    assert list(goal_home.glob("goal.json.corrupt.*"))
+
+
+def test_dedupe_stamp_rejects_naive_and_expired() -> None:
+    assert stop_mod._dedupe_stamp_is_fresh(None) is False
+    assert stop_mod._dedupe_stamp_is_fresh("   ") is False
+    assert stop_mod._dedupe_stamp_is_fresh("not-a-date") is False
+    naive = datetime.now().isoformat()
+    assert stop_mod._dedupe_stamp_is_fresh(naive) is False
+    old = (datetime.now(UTC) - timedelta(seconds=10_000)).isoformat()
+    assert stop_mod._dedupe_stamp_is_fresh(old) is False
+    future = (datetime.now(UTC) + timedelta(seconds=30)).isoformat()
+    assert stop_mod._dedupe_stamp_is_fresh(future) is False
+    fresh = datetime.now(UTC).isoformat()
+    assert stop_mod._dedupe_stamp_is_fresh(fresh) is True
+
+
+def test_payload_fallback_key_requires_int_loop() -> None:
+    assert stop_mod._stop_payload_fallback_key({"loop_count": True}) == ""
+    assert stop_mod._stop_payload_fallback_key({"status": "completed"}) == ""
+
+
+def test_subagent_stop_dedupe_replays_cached_response(
+    goal_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = {"n": 0}
+
+    def once(payload: dict[str, Any] | None) -> dict[str, Any]:
+        del payload
+        calls["n"] += 1
+        return {"followup_message": "once"}
+
+    monkeypatch.setattr(stop_mod, "handle_subagent_stop", once)
+    payload = {
+        "subagent_type": "goal-evaluator",
+        "status": "completed",
+        "loop_count": 1,
+        "generation_id": "sub-gen-1",
+    }
+    raw = json.dumps(payload)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
+    assert stop_mod.cmd_stop([]) == 0
+    monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
+    assert stop_mod.cmd_stop([]) == 0
+    assert calls["n"] == 1
+    assert (goal_home / "subagent-stop-generation.json").is_file()
+
+
+def test_stop_dedupe_io_errors_are_swallowed(
+    goal_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stamp = goal_home / "stop-generation.json"
+    stamp.write_text("{}\n", encoding="utf-8")
+    real_unlink = Path.unlink
+
+    def boom_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == "stop-generation.json":
+            raise OSError("busy")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", boom_unlink)
+    stop_mod.clear_stop_bookkeeping()
+    monkeypatch.undo()
+
+    def boom_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk")
+
+    monkeypatch.setattr(stop_mod, "atomic_write_text", boom_write)
+    stop_mod._write_stop_dedupe("gen", {"ok": True})
+    old = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    stamp.write_text(
+        json.dumps({"generation_id": "old-gen", "response": {}, "ts": old}),
+        encoding="utf-8",
+    )
+    assert stop_mod._cached_stop_response_for("old-gen") is None

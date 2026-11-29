@@ -16,9 +16,9 @@ Implement Stack, Queue, and LinkedList methods to pass test_data_structures.py.
 2. Agent reads data_structures.py and test_data_structures.py
 3. Agent implements methods incrementally (Stack first, then Queue, then LinkedList)
 4. Agent runs tests after each batch — partial passes, some failures remain
-5. Subagent evaluates — returns NO until all tests pass
+5. `goal-auditor` then `goal-evaluator` return NO until all tests pass
 6. Agent continues implementing until tests pass
-7. Subagent returns YES — agent marks goal achieved
+7. Evaluator returns YES — agent marks the goal achieved (`[goal] Goal achieved`)
 8. Multiple evaluation cycles visible in transcript
 
 ## Features Tested
@@ -35,8 +35,8 @@ Implement Stack, Queue, and LinkedList methods to pass test_data_structures.py.
 - Multiple `NO:` responses before final `YES:`
 - `pytest testing/scripts/test_data_structures.py` executed repeatedly
 - `[GOAL] Turn N/8` in followup messages
-- Subagent "Evaluate goal completion" invoked 2+ times
-- `[goal] ✓ Goal achieved` on completion
+- `goal-auditor` (`eval parse-audit`) then `goal-evaluator` (`eval parse-result`) across multiple cycles
+- `[goal] Goal achieved` on completion
 
 ## Checkpoints Expected
 

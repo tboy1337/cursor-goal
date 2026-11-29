@@ -4,24 +4,29 @@ requires = [ "setuptools>=77" ]
 
 [project]
 name = "cursor-goal"
-version = "5.1.11"
+version = "5.1.12"
 description = "Cursor IDE /cursor-goal harness (maker≠checker); not Cursor's built-in /goal"
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = [ "COPYING" ]
 authors = [ { name = "tboy1337" } ]
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 classifiers = [
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Typing :: Typed",
 ]
 dependencies = []
 optional-dependencies.dev = [
   "bandit",
   "black",
+  "blinter",
+  "build",
   "complexipy",
   "hypothesis",
   "isort",
@@ -43,9 +48,10 @@ scripts.cursor-goal = "cursor_goal.cli:main"
 
 [tool.setuptools]
 packages.find.where = [ "src" ]
+package-data.cursor_goal = [ "py.typed" ]
 
 [tool.black]
-target-version = [ "py312" ]
+target-version = [ "py311", "py312", "py313", "py314", "py315" ]
 line-length = 88
 include = '\.pyi?$'
 extend-exclude = '''
@@ -59,19 +65,18 @@ extend-exclude = '''
 profile = "black"
 line_length = 88
 known_first_party = [ "cursor_goal" ]
-src_paths = [ "src", "tests" ]
+src_paths = [ "scripts", "src", "tests" ]
 skip_glob = [ "testing/samples/**", "testing/scripts/**" ]
 
 # Classifiers stop at the newest CPython the harness matrix runs.
 [tool.pyproject-fmt]
-max_supported_python = "3.14"
+max_supported_python = "3.15"
 
 [tool.bandit]
 exclude_dirs = [ "testing", "tests" ]
 skips = [ "B404" ]
 
-# Existing functions above 15 are grandfathered in complexipy-snapshot.json.
-# New or worsened functions still fail the verify/CI gate.
+# Every function must stay at or under 15. There is no complexity snapshot.
 [tool.complexipy]
 max-complexity-allowed = 15
 paths = [ "src/cursor_goal" ]

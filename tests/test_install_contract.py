@@ -9,9 +9,10 @@ import os
 import shutil
 import subprocess
 import sys
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 from pytest_mock import MockerFixture
@@ -100,7 +101,7 @@ def test_is_goal_stop_hook_variants() -> None:
 
 
 def test_merge_when_hooks_not_dict() -> None:
-    data: dict = {"hooks": "bad"}
+    data: dict[str, Any] = {"hooks": "bad"}
     entry = build_stop_entry("python3 -u /abs/stop_hook.py")
     merged = merge_stop_hook(data, entry)
     assert isinstance(merged["hooks"], dict)
@@ -326,7 +327,9 @@ def test_merge_audit_subagent_stop_hook_preserves_evaluator() -> None:
     data = merge_audit_subagent_stop_hook(
         data, build_audit_subagent_stop_entry("python3 -u /abs/stop_hook.py")
     )
-    subagent_stop = data["hooks"]["subagentStop"]
+    hooks = data["hooks"]
+    assert isinstance(hooks, dict)
+    subagent_stop = hooks["subagentStop"]
     assert isinstance(subagent_stop, list)
     assert len(subagent_stop) == 2
     matchers = {entry["matcher"] for entry in subagent_stop}
@@ -464,7 +467,7 @@ def test_plugin_manifests_and_hooks_contract() -> None:
     assert "CURSOR_GOAL_PYTHON" in stop_cmd
     assert "absolute path" in stop_cmd
     assert "WARNING" in stop_cmd
-    assert '"%CGP%" -u' in stop_cmd
+    assert '"!CGP!" -u' in stop_cmd
     assert '"%CURSOR_GOAL_PYTHON%" -u' not in stop_cmd
     wake_cmd = (
         plugin / "skills" / "cursor-goal" / "scripts" / "wake_loop.cmd"
@@ -472,18 +475,21 @@ def test_plugin_manifests_and_hooks_contract() -> None:
     assert "CURSOR_GOAL_PYTHON" in wake_cmd
     assert "absolute path" in wake_cmd
     assert "WARNING" in wake_cmd
-    assert '"%CGP%" -u' in wake_cmd
+    assert '"!CGP!" -u' in wake_cmd
     assert '"%CURSOR_GOAL_PYTHON%" -u' not in wake_cmd
-    assert 'findstr /R "[&|<>^]"' in stop_cmd
+    assert "EnableDelayedExpansion" in stop_cmd
     assert "unsafe cmd metacharacters" in stop_cmd
-    assert 'findstr /R "[&|<>^]"' in wake_cmd
+    assert "EnableDelayedExpansion" in wake_cmd
+    assert "findstr" not in stop_cmd
+    assert "findstr" not in wake_cmd
 
 
 def test_classic_install_ps1_cgp_metachar_parity() -> None:
     """Classic install-goal.ps1 must bake marketplace-parity CGP metachar gates."""
     root = Path(__file__).resolve().parents[1]
     ps1 = (root / "scripts" / "install-goal.ps1").read_text(encoding="utf-8")
-    assert ps1.count('findstr /R "[&|<>^]"') >= 2
+    assert ps1.count("DisableDelayedExpansion") >= 2
+    assert 'findstr /R "[&|<>^]"' not in ps1
     assert "unsafe cmd metacharacters" in ps1
     assert "Protect-GoalDataDirAcl" in ps1
     assert "failure_reason" in ps1
@@ -589,6 +595,30 @@ def test_verify_checks_dev_tools_without_importing_them() -> None:
     assert absent in mod.missing_dev_modules([absent])
 
 
+def test_verify_blinter_step_fails_on_style() -> None:
+    """Batch files are gated at style severity and cannot be relaxed by blinter.ini."""
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts" / "verify.py"
+    spec = importlib.util.spec_from_file_location("cursor_goal_verify_blinter", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["cursor_goal_verify_blinter"] = mod
+    spec.loader.exec_module(mod)
+    steps = dict(
+        mod.build_steps(root=root, fix=False, skip_format=True, skip_shell=False)
+    )
+    assert steps["blinter"] == [
+        sys.executable,
+        "-m",
+        "blinter",
+        ".",
+        "--fail-on",
+        "style",
+        "--no-config",
+    ]
+    assert "blinter" in mod.REQUIRED_DEV_MODULES
+
+
 def test_verify_help_lists_full_ship_gate() -> None:
     root = Path(__file__).resolve().parents[1]
     script = root / "scripts" / "verify.py"
@@ -609,6 +639,7 @@ def test_verify_help_lists_full_ship_gate() -> None:
         "bandit",
         "pip-audit",
         "complexipy",
+        "blinter",
     ):
         assert token in out, token
 
@@ -632,9 +663,16 @@ def test_release_and_ci_run_complexipy_and_wake_smoke() -> None:
     root = Path(__file__).resolve().parents[1]
     ci = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     rel = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-    assert "complexipy src/cursor_goal --max-complexity-allowed 15 --quiet" in ci
-    assert "complexipy src/cursor_goal --max-complexity-allowed 15 --quiet" in rel
+    needle = (
+        "complexipy src/cursor_goal scripts .cursor/skills/cursor-goal/scripts "
+        "--max-complexity-allowed 15 --quiet"
+    )
+    assert needle in ci
+    assert needle in rel
     assert rel.count("python scripts/wake-smoke.py") == 3
+    blinter = "python -m blinter . --fail-on style --no-config"
+    assert ci.count(blinter) == 3
+    assert rel.count(blinter) == 3
 
 
 def test_dev_extra_does_not_list_unused_autopep8() -> None:
@@ -1276,3 +1314,152 @@ def test_install_backup_uninstall_debris_removes_trees(tmp_path: Path) -> None:
     assert not sibling.exists()
     assert not bak.backups_root(home).exists()
     assert not (agents / "goal-evaluator.md.bak.x").exists()
+
+
+_SKILL_SCRIPTS = (
+    Path(__file__).resolve().parents[1]
+    / ".cursor"
+    / "skills"
+    / "cursor-goal"
+    / "scripts"
+)
+_EXIT_STUB_C = """
+#include <string.h>
+int main(int argc, char **argv) {
+    int i;
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-c") == 0) {
+            return 0;
+        }
+    }
+    return 7;
+}
+"""
+
+
+def _load_skill_script(path: Path, module_name: str) -> ModuleType:
+    """Import a skill entry script without running it as __main__."""
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _launcher_env(data_dir: Path, python: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env["CURSOR_GOAL_DATA"] = str(data_dir.resolve())
+    env["CURSOR_GOAL_PYTHON"] = python
+    env["CURSOR_GOAL_WAKE"] = "0"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def _run_cmd_launcher(
+    script: Path, env: dict[str, str], args: list[str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["cmd", "/d", "/c", str(script), *(args or [])],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=30,
+        check=False,
+    )
+
+
+def test_skill_run_goal_and_stop_hook_import_without_starting(
+    goal_home: Path,
+) -> None:
+    """Skill entry scripts must import without invoking the user's real hook."""
+    stop_hook = _load_skill_script(
+        _SKILL_SCRIPTS / "stop_hook.py", "cursor_goal_skill_stop_hook_under_test"
+    )
+    run_goal = _load_skill_script(
+        _SKILL_SCRIPTS / "run_goal.py", "cursor_goal_skill_run_goal_under_test"
+    )
+    assert stop_hook.__name__ != "__main__"
+    assert run_goal.__name__ != "__main__"
+    assert callable(stop_hook.main)
+    assert callable(run_goal.main)
+    old_stdin = sys.stdin
+    sys.stdin = io.StringIO('{"status":"completed","loop_count":0}')
+    try:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = int(stop_hook.main())
+    finally:
+        sys.stdin = old_stdin
+    assert code == 0
+    assert out.getvalue().strip().startswith("{")
+    status_out = io.StringIO()
+    status_err = io.StringIO()
+    with redirect_stdout(status_out), redirect_stderr(status_err):
+        status = int(run_goal.main(["manage", "status"]))
+    assert status == 0
+    assert "No active goal" in status_out.getvalue()
+    assert goal_home.is_dir()
+
+
+def _compile_exit_stub(directory: Path) -> Path:
+    source = directory / "stubpy.c"
+    exe = directory / "stubpy.exe"
+    source.write_text(_EXIT_STUB_C, encoding="ascii")
+    completed = subprocess.run(
+        ["gcc", "-O2", "-s", "-o", str(exe), str(source)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    assert exe.is_file()
+    return exe
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe launchers are Windows-only")
+@pytest.mark.parametrize("script_name", ["stop_hook.cmd", "wake_loop.cmd"])
+def test_cmd_launcher_rejects_ampersand_python(
+    tmp_path: Path, script_name: str
+) -> None:
+    marker = tmp_path / "injected-marker.txt"
+    data = tmp_path / "data"
+    data.mkdir()
+    python = sys.executable
+    injected = f'{python} & echo INJECTED> "{marker}"'
+    result = _run_cmd_launcher(
+        _SKILL_SCRIPTS / script_name, _launcher_env(data, injected)
+    )
+    assert result.returncode != 0
+    assert not marker.exists()
+    assert "metacharacter" in result.stderr.lower()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe launchers are Windows-only")
+@pytest.mark.parametrize("script_name", ["stop_hook.cmd", "wake_loop.cmd"])
+def test_cmd_launcher_rejects_relative_python(tmp_path: Path, script_name: str) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    result = _run_cmd_launcher(
+        _SKILL_SCRIPTS / script_name, _launcher_env(data, "python.exe")
+    )
+    assert result.returncode != 0
+    assert "absolute" in result.stderr.lower()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe launchers are Windows-only")
+@pytest.mark.parametrize("script_name", ["stop_hook.cmd", "wake_loop.cmd"])
+def test_cmd_launcher_propagates_python_exit(tmp_path: Path, script_name: str) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    stub_dir = tmp_path / "stub"
+    stub_dir.mkdir()
+    stub = _compile_exit_stub(stub_dir)
+    result = _run_cmd_launcher(
+        _SKILL_SCRIPTS / script_name, _launcher_env(data, str(stub))
+    )
+    assert result.returncode == 7

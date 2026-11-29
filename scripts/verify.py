@@ -3,8 +3,9 @@
 
 Runs isort/black/pyproject-fmt (or optional auto-fix), mypy, pylint, complexipy,
 bandit, pip-audit, version-sync, plugin-tree-sync, pytest with multi-metric
-coverage (>=95% statement/branch/function/combined), wake-smoke, ShellCheck,
-install-smoke, and on Windows PSScriptAnalyzer + Pester (>=95% command coverage).
+coverage (>=95% statement/branch/function/combined), wake-smoke, blinter,
+ShellCheck, install-smoke, and on Windows PSScriptAnalyzer + Pester
+(>=95% command coverage).
 
 Usage:
   python3 scripts/verify.py          # Windows: py -3
@@ -29,9 +30,12 @@ from pathlib import Path
 
 LOG = logging.getLogger("verify")
 
-SRC_PATHS = ("src", "tests", "scripts")
+SKILL_SCRIPTS = ".cursor/skills/cursor-goal/scripts"
+SRC_PATHS = ("src", "tests", "scripts", SKILL_SCRIPTS)
 MYPY_TARGET = "src/cursor_goal"
 PYLINT_TARGET = "src/cursor_goal"
+LINT_TARGETS = (MYPY_TARGET, "scripts", SKILL_SCRIPTS)
+TYPECHECK_TARGETS = (MYPY_TARGET, "tests", "scripts", SKILL_SCRIPTS)
 PYTEST_TARGET = "tests"
 PYPROJECT_TOML = "pyproject.toml"
 COVERAGE_JSON = "coverage.json"
@@ -43,6 +47,7 @@ REQUIRED_DEV_MODULES = (
     "mypy",
     "pylint",
     "black",
+    "blinter",
     "isort",
     "pyproject_fmt",
     "bandit",
@@ -68,7 +73,7 @@ def repo_root() -> Path:
 
 
 def setup_logging(*, verbose: bool) -> None:
-    """Configure only the verify logger so importing tools cannot spoof [verify] ERROR."""
+    """Configure only the verify logger so imports cannot spoof [verify] ERROR."""
     level = logging.DEBUG if verbose else logging.INFO
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("[verify] %(levelname)s: %(message)s"))
@@ -123,7 +128,8 @@ def run_step(name: str, command: Sequence[str], *, cwd: Path) -> StepResult:
     display = " ".join(command)
     LOG.info("START %s: %s", name, display)
     started = time.perf_counter()
-    completed = subprocess.run(
+    # Argv is a fixed verify-gate step built in this file, not user input.
+    completed = subprocess.run(  # nosec B603
         list(command),
         cwd=cwd,
         check=False,
@@ -210,70 +216,79 @@ def bash_scripts(root: Path) -> list[Path]:
     return sorted(path for path in found if path.is_file())
 
 
-def build_steps(
-    *,
-    root: Path,
-    fix: bool,
-    skip_format: bool,
-    skip_shell: bool,
-) -> list[tuple[str, list[str]]]:
-    py = sys.executable
-    steps: list[tuple[str, list[str]]] = []
+_Step = tuple[str, list[str]]
 
-    if not skip_format:
-        if fix:
-            steps.append(("isort (fix)", [*isort_invocation(py), *SRC_PATHS]))
-            steps.append(("black (fix)", [py, "-m", "black", *SRC_PATHS]))
-            steps.append(
-                (
-                    "pyproject-fmt (fix)",
-                    [*pyproject_fmt_invocation(py), PYPROJECT_TOML],
-                )
-            )
-        else:
-            steps.append(
-                (
-                    "isort (check)",
-                    [
-                        *isort_invocation(py),
-                        "--check-only",
-                        "--diff",
-                        *SRC_PATHS,
-                    ],
-                )
-            )
-            steps.append(
-                (
-                    "black (check)",
-                    [py, "-m", "black", "--check", "--diff", *SRC_PATHS],
-                )
-            )
-            steps.append(
-                (
-                    "pyproject-fmt (check)",
-                    [*pyproject_fmt_invocation(py), "--check", PYPROJECT_TOML],
-                )
-            )
 
-    steps.append(("mypy", [py, "-m", "mypy", MYPY_TARGET]))
-    steps.append(("pylint", [py, "-m", "pylint", PYLINT_TARGET]))
+def _append_format_fix(steps: list[_Step], py: str) -> None:
+    """Append in-place formatter commands."""
+    steps.append(("isort (fix)", [*isort_invocation(py), *SRC_PATHS]))
+    steps.append(("black (fix)", [py, "-m", "black", *SRC_PATHS]))
+    steps.append(
+        ("pyproject-fmt (fix)", [*pyproject_fmt_invocation(py), PYPROJECT_TOML])
+    )
+
+
+def _append_format_check(steps: list[_Step], py: str) -> None:
+    """Append check-only formatter commands."""
+    steps.append(
+        (
+            "isort (check)",
+            [*isort_invocation(py), "--check-only", "--diff", *SRC_PATHS],
+        )
+    )
+    steps.append(
+        ("black (check)", [py, "-m", "black", "--check", "--diff", *SRC_PATHS])
+    )
+    steps.append(
+        (
+            "pyproject-fmt (check)",
+            [*pyproject_fmt_invocation(py), "--check", PYPROJECT_TOML],
+        )
+    )
+
+
+def _append_format_steps(steps: list[_Step], *, py: str, fix: bool) -> None:
+    """Append isort, black, and pyproject-fmt, fixing or checking."""
+    if fix:
+        _append_format_fix(steps, py)
+        return
+    _append_format_check(steps, py)
+
+
+def _append_complexipy(steps: list[_Step], py: str) -> None:
+    """Append complexipy, or a failing stub when the executable is missing."""
     complexipy = shutil.which("complexipy")
     if complexipy is None:
         LOG.error('complexipy not on PATH; install with: pip install -e ".[dev]"')
         steps.append(
             ("complexipy", [py, "-c", "raise SystemExit('complexipy missing')"])
         )
-    else:
-        steps.append(
-            (
-                "complexipy",
-                [complexipy, MYPY_TARGET, "--max-complexity-allowed", "15", "--quiet"],
-            )
+        return
+    steps.append(
+        (
+            "complexipy",
+            [complexipy, *LINT_TARGETS, "--max-complexity-allowed", "15", "--quiet"],
         )
+    )
+
+
+def _append_optional_script(
+    steps: list[_Step], *, name: str, path: Path, command: list[str]
+) -> None:
+    """Append *command* when *path* exists."""
+    if path.is_file():
+        steps.append((name, command))
+
+
+def _append_static_steps(steps: list[_Step], *, root: Path, py: str) -> None:
+    """Append type, lint, security, version, test, and smoke steps."""
+    steps.append(("mypy", [py, "-m", "mypy", *TYPECHECK_TARGETS]))
+    steps.append(("pylint", [py, "-m", "pylint", *LINT_TARGETS]))
+    _append_complexipy(steps, py)
     steps.append(
         (
             "bandit",
-            [py, "-m", "bandit", "-r", MYPY_TARGET, "-c", "pyproject.toml", "-q"],
+            [py, "-m", "bandit", "-r", *LINT_TARGETS, "-c", "pyproject.toml", "-q"],
         )
     )
     steps.append(
@@ -290,20 +305,15 @@ def build_steps(
             ],
         )
     )
-    steps.append(
-        (
-            "version-sync",
-            [py, str(root / "scripts" / "check_version_sync.py")],
-        )
-    )
+    version_sync = root / "scripts" / "check_version_sync.py"
+    steps.append(("version-sync", [py, str(version_sync)]))
     plugin_sync = root / "scripts" / "sync-plugin-tree.py"
-    if plugin_sync.is_file():
-        steps.append(
-            (
-                "plugin-tree-sync",
-                [py, str(plugin_sync), "--check"],
-            )
-        )
+    _append_optional_script(
+        steps,
+        name="plugin-tree-sync",
+        path=plugin_sync,
+        command=[py, str(plugin_sync), "--check"],
+    )
     steps.append(
         (
             "pytest",
@@ -325,79 +335,106 @@ def build_steps(
         )
     )
     wake_smoke = root / "scripts" / "wake-smoke.py"
-    if wake_smoke.is_file():
-        steps.append(
-            (
-                "wake-smoke",
-                [py, str(wake_smoke)],
-            )
+    _append_optional_script(
+        steps, name="wake-smoke", path=wake_smoke, command=[py, str(wake_smoke)]
+    )
+
+
+def _append_blinter(steps: list[_Step], *, py: str) -> None:
+    """Lint every .bat/.cmd in the repo, failing on style and above.
+
+    ``--no-config`` keeps the gate on blinter's defaults instead of a repo
+    ``blinter.ini`` that could raise the line length or disable rules.
+    """
+    steps.append(
+        (
+            "blinter",
+            [py, "-m", "blinter", ".", "--fail-on", "style", "--no-config"],
         )
+    )
 
+
+def _append_shellcheck(steps: list[_Step], *, py: str, root: Path) -> None:
+    """Append shellcheck, or a failing stub / skip when it cannot run."""
+    shellcheck = shutil.which("shellcheck")
+    scripts = bash_scripts(root)
+    if shellcheck is None:
+        # shellcheck-py installs a console script when .[dev] is installed.
+        LOG.error(
+            "shellcheck not on PATH; install with: pip install shellcheck-py "
+            "(or ./scripts/run-shellcheck.sh)"
+        )
+        steps.append(
+            ("shellcheck", [py, "-c", "raise SystemExit('shellcheck missing')"])
+        )
+        return
+    if not scripts:
+        LOG.warning("No bash scripts found under scripts/; skipping shellcheck")
+        return
+    steps.append(
+        ("shellcheck", [shellcheck, "--severity=warning", *[str(p) for p in scripts]])
+    )
+
+
+def _powershell_step(powershell: str, script: Path) -> list[str]:
+    """Return a non-interactive PowerShell command for *script*."""
+    return [
+        powershell,
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script),
+    ]
+
+
+def _append_windows_ps_steps(steps: list[_Step], *, root: Path) -> None:
+    """Append PSScriptAnalyzer/Pester and the Windows install smoke."""
+    powershell = shutil.which("powershell") or shutil.which("pwsh")
+    if powershell is None:
+        LOG.warning("powershell not found; skipping PSScriptAnalyzer/Pester")
+        return
+    steps.append(
+        ("powershell-tests", _powershell_step(powershell, root / POWERSHELL_TESTS))
+    )
+    smoke = root / "scripts" / "install-smoke.ps1"
+    if smoke.is_file():
+        steps.append(("install-smoke", _powershell_step(powershell, smoke)))
+
+
+def _append_posix_install_smoke(steps: list[_Step], *, root: Path) -> None:
+    """Append the bash install smoke when the script is present."""
+    smoke_sh = root / "scripts" / "install-smoke.sh"
+    if smoke_sh.is_file():
+        steps.append(("install-smoke", ["bash", str(smoke_sh)]))
+
+
+def _append_shell_steps(steps: list[_Step], *, py: str, root: Path) -> None:
+    """Append blinter, shellcheck, and the platform install smoke."""
+    _append_blinter(steps, py=py)
+    _append_shellcheck(steps, py=py, root=root)
+    # A plain bool so mypy on Windows does not treat the other branch as dead.
+    on_windows = sys.platform == "win32"
+    if on_windows:
+        _append_windows_ps_steps(steps, root=root)
+        return
+    _append_posix_install_smoke(steps, root=root)
+
+
+def build_steps(
+    *,
+    root: Path,
+    fix: bool,
+    skip_format: bool,
+    skip_shell: bool,
+) -> list[tuple[str, list[str]]]:
+    py = sys.executable
+    steps: list[_Step] = []
+    if not skip_format:
+        _append_format_steps(steps, py=py, fix=fix)
+    _append_static_steps(steps, root=root, py=py)
     if not skip_shell:
-        shellcheck = shutil.which("shellcheck")
-        scripts = bash_scripts(root)
-        if shellcheck is None:
-            # shellcheck-py installs a console script when .[dev] is installed.
-            LOG.error(
-                "shellcheck not on PATH; install with: pip install shellcheck-py "
-                "(or ./scripts/run-shellcheck.sh)"
-            )
-            steps.append(
-                ("shellcheck", [py, "-c", "raise SystemExit('shellcheck missing')"])
-            )
-        elif not scripts:
-            LOG.warning("No bash scripts found under scripts/; skipping shellcheck")
-        else:
-            steps.append(
-                (
-                    "shellcheck",
-                    [shellcheck, "--severity=warning", *[str(p) for p in scripts]],
-                )
-            )
-
-        if sys.platform == "win32":
-            powershell = shutil.which("powershell") or shutil.which("pwsh")
-            if powershell is None:
-                LOG.warning("powershell not found; skipping PSScriptAnalyzer/Pester")
-            else:
-                steps.append(
-                    (
-                        "powershell-tests",
-                        [
-                            powershell,
-                            "-NoProfile",
-                            "-ExecutionPolicy",
-                            "Bypass",
-                            "-File",
-                            str(root / POWERSHELL_TESTS),
-                        ],
-                    )
-                )
-                smoke = root / "scripts" / "install-smoke.ps1"
-                if smoke.is_file():
-                    steps.append(
-                        (
-                            "install-smoke",
-                            [
-                                powershell,
-                                "-NoProfile",
-                                "-ExecutionPolicy",
-                                "Bypass",
-                                "-File",
-                                str(smoke),
-                            ],
-                        )
-                    )
-        else:
-            smoke_sh = root / "scripts" / "install-smoke.sh"
-            if smoke_sh.is_file():
-                steps.append(
-                    (
-                        "install-smoke",
-                        ["bash", str(smoke_sh)],
-                    )
-                )
-
+        _append_shell_steps(steps, py=py, root=root)
     return steps
 
 
@@ -406,7 +443,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         description=(
             "Run the local ship gate: isort, black, pyproject-fmt, mypy, pylint, "
             "complexipy, bandit, pip-audit, version-sync, plugin-tree-sync, "
-            "pytest (+ multi-metric coverage), wake-smoke, shellcheck, "
+            "pytest (+ multi-metric coverage), wake-smoke, blinter, shellcheck, "
             "install-smoke, and on Windows PSScriptAnalyzer/Pester."
         )
     )
@@ -423,7 +460,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--skip-shell",
         action="store_true",
-        help="Skip ShellCheck, install-smoke, and on Windows PSScriptAnalyzer/Pester.",
+        help=(
+            "Skip blinter, ShellCheck, install-smoke, and on Windows "
+            "PSScriptAnalyzer/Pester."
+        ),
     )
     parser.add_argument(
         "-v",

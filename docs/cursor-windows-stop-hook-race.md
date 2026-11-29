@@ -40,7 +40,9 @@ Parent-side spawn fixes (windowsHide, wait-for-close) apply to **Cursor’s** pr
 
 ### Best-effort stop hook (secondary)
 
-- Windows installer writes `stop_hook.cmd` with absolute Python and `PYTHONUNBUFFERED=1`
+- Windows launchers set `PYTHONUNBUFFERED=1`. Classic `install-goal.ps1` bakes an absolute Python used only when `CURSOR_GOAL_PYTHON` is unset. The source template and the marketplace copy fall through to PATH `py`, then `python`, then `python3` in that case
+- When `CURSOR_GOAL_PYTHON` is set, classic bake, the source template, and the marketplace `stop_hook.cmd` / `wake_loop.cmd` validate it in PowerShell (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command …`) before the value is used as a command: empty, cmd metacharacters (`" & | < > ^ % ! ( ) ;` and CR/LF), not absolute, missing, or older than Python 3.11
+- Branches are `if errorlevel` (5 missing, 4 not absolute, 3 unsafe, 1 any other non-zero from that PowerShell check, then a separate 3.11 probe). There is no `echo %CGP% | findstr` pipe
 - `emit()` flushes stdout, best-effort `fsync`, then drains (`CURSOR_GOAL_STOP_DRAIN_MS`; default ~250ms on Windows, ~100ms elsewhere)
 - Always writes `~/.cursor-goal/data/last-stop-response.json` (`ts`, `pid`, `payload`) for diagnosis when this process owns singleflight
 - Marketplace dual hooks: the lock **loser exits silently** (no stdout `{}`, no diagnostic overwrite) so Cursor cannot clobber a real followup
@@ -54,7 +56,7 @@ Parent-side spawn fixes (windowsHide, wait-for-close) apply to **Cursor’s** pr
 
 ### Primary protocol
 
-In-turn `goal-evaluator` Task evaluation. Never end a pursuing turn idle waiting for the stop hook.
+In-turn `goal-auditor` then `goal-evaluator`. Never end a pursuing turn idle waiting for the stop hook.
 
 ## Verify a future Cursor fix
 

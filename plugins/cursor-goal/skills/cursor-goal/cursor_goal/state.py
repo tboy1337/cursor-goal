@@ -7,13 +7,15 @@ import json
 import os
 import secrets
 import shutil
-import subprocess  # nosec B404
+import subprocess
 import threading
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from cursor_goal.bounded_io import read_text_capped
 from cursor_goal.fs_lock import GoalLockTimeoutError
 from cursor_goal.fs_lock import lock_acquire as _fs_lock_acquire
 from cursor_goal.fs_lock import lock_release as _fs_lock_release
@@ -91,6 +93,19 @@ __all__ = (
     "record_parse_audit",
     "record_parse_result",
     "update_goal_fields",
+    "has_audit_signal",
+    "has_audit_confirm_signal",
+    "audit_signal_tree_stale",
+    "audit_confirm_signal_tree_stale",
+    "_clear_audit_signal_unlocked",
+    "_clear_audit_confirm_signal_unlocked",
+    "_write_audit_signal_unlocked",
+    "_write_audit_confirm_signal_unlocked",
+    "_has_audit_signal_unlocked",
+    "_has_audit_confirm_signal_unlocked",
+    "_has_bound_signal_unlocked",
+    "_audit_fingerprint_matches_unlocked",
+    "_audit_confirm_fingerprint_matches_unlocked",
     "now_iso",
     "clamp_turn_budget",
     "clamp_wake_budget",
@@ -115,19 +130,47 @@ class CorruptGoalError(ValueError):
     """Raised when goal.json exists but cannot be loaded as a valid GoalState."""
 
 
+def _replace_private_temp(tmp: Path, path: Path) -> None:
+    """Replace *path* with *tmp*, retrying transient Windows sharing violations."""
+    attempts = 5 if os.name == "nt" else 1
+    last_error: PermissionError | None = None
+    for attempt in range(attempts):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError as exc:
+            last_error = exc
+            logger.debug(
+                "atomic replace attempt %s failed for %s: %s",
+                attempt + 1,
+                path,
+                exc,
+            )
+            time.sleep(0.05)
+    if last_error is not None:
+        raise last_error
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     """Write *text* via temp file + replace; prefer private mode bits."""
+    if path_has_symlink_or_reparse(path.parent) or (
+        path.exists() and path_has_symlink_or_reparse(path)
+    ):
+        raise OSError(f"refusing atomic write through symlink/reparse path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         if os.name != "nt":
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
             fd = os.open(tmp, flags, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
         else:
-            tmp.write_text(text, encoding="utf-8")
-        tmp.replace(path)
+            tmp.write_text(text, encoding="utf-8", newline="\n")
+            _harden_windows_acl(tmp, force=True)
+        _replace_private_temp(tmp, path)
     except Exception:
         logger.exception("atomic_write_text failed for %s; removing temp %s", path, tmp)
         if tmp.exists():
@@ -167,33 +210,81 @@ def _audit_response_hash(response_text: str) -> str:
     return digest
 
 
-def compute_tree_fingerprint(*, cwd: str | None = None) -> str:
-    """Return a SHA-256 of ``git status --porcelain=v1 -uall``.
+def _git_subprocess_env() -> dict[str, str]:
+    """Environment for git probes with caller GIT_* overrides removed."""
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("GIT_") and key != "GIT_EXEC_PATH":
+            env.pop(key, None)
+    return env
 
-    When git is missing, the timeout fires, or *cwd* is not a git work tree,
-    return ``NOGIT_TREE_FINGERPRINT`` (``nogit``). Drift detection then cannot
-    prove a change; matching ``nogit`` values do not reject ``manage done``.
+
+def _git_capture(git_bin: str, args: list[str], *, cwd: str | None) -> str | None:
+    """Return stdout, or None when git cannot answer."""
+    try:
+        proc = subprocess.run(  # nosec B603
+            [git_bin, "-c", "core.fsmonitor=false", *args],
+            cwd=cwd or None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=TREE_FINGERPRINT_TIMEOUT_SEC,
+            check=False,
+            env=_git_subprocess_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.info("tree fingerprint git %s failed: %s", args[:2], exc)
+        return None
+    if proc.returncode != 0:
+        logger.info("tree fingerprint git %s exit %s", args[:2], proc.returncode)
+        return None
+    return proc.stdout
+
+
+def compute_tree_fingerprint(*, cwd: str | None = None) -> str:
+    """Return a SHA-256 of HEAD, status, diff, and untracked file bytes.
+
+    Status alone misses re-edits of already-modified files and clean-tree
+    HEAD changes. When git is missing, the timeout fires, or *cwd* is not a
+    git work tree, return ``NOGIT_TREE_FINGERPRINT``.
     """
     git_bin = shutil.which("git")
     if not git_bin:
         logger.info("tree fingerprint fallback nogit: git not on PATH")
         return NOGIT_TREE_FINGERPRINT
-    try:
-        proc = subprocess.run(  # nosec B603
-            [git_bin, "status", "--porcelain=v1", "-uall"],
-            cwd=cwd or None,
-            capture_output=True,
-            text=True,
-            timeout=TREE_FINGERPRINT_TIMEOUT_SEC,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.info("tree fingerprint fallback nogit: %s", exc)
+    head = _git_capture(git_bin, ["rev-parse", "HEAD"], cwd=cwd)
+    status = _git_capture(git_bin, ["status", "--porcelain=v1", "-uall"], cwd=cwd)
+    if status is None:
+        logger.info("tree fingerprint fallback nogit: git status failed")
         return NOGIT_TREE_FINGERPRINT
-    if proc.returncode != 0:
-        logger.info("tree fingerprint fallback nogit: git exit %s", proc.returncode)
-        return NOGIT_TREE_FINGERPRINT
-    digest = hashlib.sha256(proc.stdout.encode("utf-8")).hexdigest()
+    diff = ""
+    if head is not None:
+        captured = _git_capture(git_bin, ["diff", "HEAD", "--binary"], cwd=cwd)
+        diff = captured or ""
+    hasher = hashlib.sha256()
+    hasher.update(b"head\0")
+    hasher.update((head or "unborn").encode("utf-8"))
+    hasher.update(b"\0status\0")
+    hasher.update(status.encode("utf-8"))
+    hasher.update(b"\0diff\0")
+    hasher.update(diff.encode("utf-8"))
+    root = Path(cwd) if cwd else Path.cwd()
+    for line in status.splitlines():
+        if not line.startswith("?? "):
+            continue
+        rel = line[3:].strip().strip('"')
+        file_path = root / rel
+        try:
+            if not file_path.is_file():
+                continue
+            payload = file_path.read_bytes()[:65536]
+        except OSError:
+            payload = b""
+        hasher.update(b"\0untracked\0")
+        hasher.update(rel.encode("utf-8", errors="replace"))
+        hasher.update(payload)
+    digest = hasher.hexdigest()
     logger.debug("tree fingerprint cwd=%s digest=%s", cwd or ".", digest[:12])
     return digest
 
@@ -242,11 +333,15 @@ def goal_lock() -> Iterator[None]:
             _lock_nest.depth = depth
         return
     path = lock_path()
+    if path_has_symlink_or_reparse(path.parent):
+        raise OSError(f"refusing goal.lock under symlink/reparse path: {path.parent}")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _chmod_dir_private(path.parent)
-    handle = open(path, "a+b")
+    handle = open(path, "a+b")  # noqa: SIM115 — closed in finally
+    acquired = False
     try:
         _lock_acquire(handle)
+        acquired = True
         _lock_nest.depth = 1
         try:
             yield
@@ -254,7 +349,8 @@ def goal_lock() -> Iterator[None]:
             _lock_nest.depth = 0
     finally:
         try:
-            _lock_release(handle)
+            if acquired:
+                _lock_release(handle)
         finally:
             handle.close()
 
@@ -314,6 +410,50 @@ def _quarantine_corrupt_goal(reason: str) -> Path | None:
     return dest
 
 
+def _fail_corrupt_goal(
+    message: str,
+    *log_args: object,
+    quarantine_reason: str,
+    detail: str,
+    raise_corrupt: bool,
+    cause: BaseException | None = None,
+) -> None:
+    """Log, quarantine, and optionally raise for a corrupt goal.json."""
+    logger.error(message, *log_args)
+    quarantine = _quarantine_corrupt_goal(quarantine_reason)
+    if quarantine is not None:
+        detail = f"{detail} (quarantined to {quarantine.name})"
+    if not raise_corrupt:
+        return
+    if cause is None:
+        raise CorruptGoalError(detail)
+    raise CorruptGoalError(detail) from cause
+
+
+def _load_goal_object(raw: object, *, raise_corrupt: bool) -> GoalState | None:
+    """Parse a decoded JSON value into a goal, quarantining corrupt objects."""
+    if not isinstance(raw, dict):
+        _fail_corrupt_goal(
+            "goal.json is not an object",
+            quarantine_reason="not an object",
+            detail="goal.json is not an object",
+            raise_corrupt=raise_corrupt,
+        )
+        return None
+    try:
+        return GoalState.from_dict(raw)
+    except ValueError as exc:
+        _fail_corrupt_goal(
+            "Corrupt goal.json fields: %s",
+            exc,
+            quarantine_reason=f"corrupt fields: {exc}",
+            detail=f"goal.json corrupt: {exc}",
+            raise_corrupt=raise_corrupt,
+            cause=exc,
+        )
+        return None
+
+
 def load_goal(*, raise_corrupt: bool = False) -> GoalState | None:
     """Load goal.json.
 
@@ -328,36 +468,18 @@ def load_goal(*, raise_corrupt: bool = False) -> GoalState | None:
     try:
         # utf-8-sig tolerates a BOM (e.g. from a Windows editor) that would
         # otherwise make a byte-for-byte valid JSON file fail to parse.
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        raw = json.loads(read_text_capped(path))
     except (OSError, json.JSONDecodeError) as exc:
-        logger.error("Failed to read goal.json: %s", exc)
-        quarantine = _quarantine_corrupt_goal(f"unreadable: {exc}")
-        detail = f"goal.json unreadable: {exc}"
-        if quarantine is not None:
-            detail = f"{detail} (quarantined to {quarantine.name})"
-        if raise_corrupt:
-            raise CorruptGoalError(detail) from exc
+        _fail_corrupt_goal(
+            "Failed to read goal.json: %s",
+            exc,
+            quarantine_reason=f"unreadable: {exc}",
+            detail=f"goal.json unreadable: {exc}",
+            raise_corrupt=raise_corrupt,
+            cause=exc,
+        )
         return None
-    if not isinstance(raw, dict):
-        logger.error("goal.json is not an object")
-        quarantine = _quarantine_corrupt_goal("not an object")
-        detail = "goal.json is not an object"
-        if quarantine is not None:
-            detail = f"{detail} (quarantined to {quarantine.name})"
-        if raise_corrupt:
-            raise CorruptGoalError(detail)
-        return None
-    try:
-        return GoalState.from_dict(raw)
-    except ValueError as exc:
-        logger.error("Corrupt goal.json fields: %s", exc)
-        quarantine = _quarantine_corrupt_goal(f"corrupt fields: {exc}")
-        detail = f"goal.json corrupt: {exc}"
-        if quarantine is not None:
-            detail = f"{detail} (quarantined to {quarantine.name})"
-        if raise_corrupt:
-            raise CorruptGoalError(detail) from exc
-        return None
+    return _load_goal_object(raw, raise_corrupt=raise_corrupt)
 
 
 def save_goal(state: GoalState) -> None:
@@ -415,6 +537,11 @@ def clear_goal_files() -> bool:
         if confirm_flag.exists():
             confirm_flag.unlink()
         clear_last_stop_response()
+        from cursor_goal.stop import (  # isort: skip  # pylint: disable=import-outside-toplevel
+            clear_stop_bookkeeping,
+        )
+
+        clear_stop_bookkeeping()
         if existed:
             logger.info("Cleared goal and evaluator/audit signals")
         else:
@@ -425,6 +552,26 @@ def clear_goal_files() -> bool:
 def clear_eval_signal() -> None:
     with goal_lock():
         _clear_eval_signal_unlocked()
+
+
+# Audit helpers live in state_audit to keep this module under pylint's
+# 1000-line limit. Imported here, not at the top, because state_audit imports
+# this module (circular).
+from cursor_goal.state_audit import (  # noqa: E402  # isort: skip  # pylint: disable=cyclic-import,protected-access,wrong-import-position
+    _audit_confirm_fingerprint_matches_unlocked,
+    _audit_fingerprint_matches_unlocked,
+    _clear_audit_confirm_signal_unlocked,
+    _clear_audit_signal_unlocked,
+    _has_audit_confirm_signal_unlocked,
+    _has_audit_signal_unlocked,
+    _has_bound_signal_unlocked,
+    _write_audit_confirm_signal_unlocked,
+    _write_audit_signal_unlocked,
+    audit_confirm_signal_tree_stale,
+    audit_signal_tree_stale,
+    has_audit_confirm_signal,
+    has_audit_signal,
+)
 
 
 def clear_protocol_signals() -> None:
@@ -731,268 +878,3 @@ def _has_eval_signal_unlocked(state: GoalState) -> bool:
         expected_verdict="YES",
         label="Eval",
     )
-
-
-def _clear_audit_signal_unlocked() -> None:
-    flag = audit_flag_path()
-    if flag.exists():
-        flag.unlink()
-        logger.info("Cleared remaining-work audit signal")
-    _clear_audit_confirm_signal_unlocked()
-
-
-def _clear_audit_confirm_signal_unlocked() -> None:
-    flag = audit_confirm_flag_path()
-    if flag.exists():
-        flag.unlink()
-        logger.info("Cleared remaining-work confirm audit signal")
-
-
-def _write_audit_signal_unlocked(
-    state: GoalState, *, reason: str, response_text: str = ""
-) -> None:
-    """Atomically write CLEAR-bound audit signal for *state* (caller holds lock)."""
-    data_dir()
-    flag = audit_flag_path()
-    fingerprint = compute_tree_fingerprint(cwd=_fingerprint_cwd_for_state(state))
-    payload = {
-        "condition_hash": state.content_hash(),
-        "created_at": now_iso(),
-        "verdict": "CLEAR",
-        "reason": reason,
-        "tree_fingerprint": fingerprint,
-        "response_hash": _audit_response_hash(response_text),
-        "kind": "primary",
-    }
-    atomic_write_text(
-        flag,
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-    )
-    logger.info(
-        "Recorded remaining-work audit signal hash=%s fingerprint=%s",
-        payload["condition_hash"],
-        fingerprint[:16],
-    )
-
-
-def _write_audit_confirm_signal_unlocked(
-    state: GoalState, *, reason: str, response_text: str
-) -> None:
-    """Write confirm-pass CLEAR; require a distinct primary CLEAR on this tree."""
-    if not _has_audit_signal_unlocked(state):
-        raise ValueError(
-            "Cannot record confirm CLEAR without a primary CLEAR remaining-work "
-            "audit signal"
-        )
-    if not _audit_fingerprint_matches_unlocked(state):
-        raise ValueError(
-            "Cannot record confirm CLEAR: primary remaining-work audit is stale "
-            "(working tree changed)"
-        )
-    digest = _audit_response_hash(response_text)
-    primary = _read_audit_flag_unlocked() or {}
-    prior = str(primary.get("response_hash") or "")
-    if prior and prior == digest:
-        raise ValueError(
-            "Confirm CLEAR response matches the primary CLEAR (copy-paste). "
-            "Spawn a new goal-auditor with eval audit-prompt --confirm."
-        )
-    data_dir()
-    flag = audit_confirm_flag_path()
-    fingerprint = compute_tree_fingerprint(cwd=_fingerprint_cwd_for_state(state))
-    payload = {
-        "condition_hash": state.content_hash(),
-        "created_at": now_iso(),
-        "verdict": "CLEAR",
-        "reason": reason,
-        "tree_fingerprint": fingerprint,
-        "response_hash": digest,
-        "kind": "confirm",
-    }
-    atomic_write_text(
-        flag,
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-    )
-    logger.info(
-        "Recorded remaining-work confirm audit signal hash=%s fingerprint=%s",
-        payload["condition_hash"],
-        fingerprint[:16],
-    )
-
-
-def has_audit_signal() -> bool:
-    """Return True when a CLEAR-bound audit signal matches the current tree."""
-    with goal_lock():
-        state = load_goal()
-        if state is None:
-            return False
-        return _has_audit_signal_unlocked(
-            state
-        ) and _audit_fingerprint_matches_unlocked(state)
-
-
-def has_audit_confirm_signal() -> bool:
-    """Return True when a confirm-pass CLEAR matches the current tree."""
-    with goal_lock():
-        state = load_goal()
-        if state is None:
-            return False
-        return _has_audit_confirm_signal_unlocked(
-            state
-        ) and _audit_confirm_fingerprint_matches_unlocked(state)
-
-
-def audit_signal_tree_stale() -> bool:
-    """Return True when CLEAR is bound but the working tree changed after it."""
-    with goal_lock():
-        state = load_goal()
-        if state is None:
-            return False
-        if not _has_audit_signal_unlocked(state):
-            return False
-        return not _audit_fingerprint_matches_unlocked(state)
-
-
-def audit_confirm_signal_tree_stale() -> bool:
-    """Return True when confirm CLEAR is bound but the tree changed after it."""
-    with goal_lock():
-        state = load_goal()
-        if state is None:
-            return False
-        if not _has_audit_confirm_signal_unlocked(state):
-            return False
-        return not _audit_confirm_fingerprint_matches_unlocked(state)
-
-
-def _has_audit_signal_unlocked(state: GoalState) -> bool:
-    return _has_bound_signal_unlocked(
-        audit_flag_path(),
-        state,
-        expected_verdict="CLEAR",
-        label="Audit",
-    )
-
-
-def _has_audit_confirm_signal_unlocked(state: GoalState) -> bool:
-    return _has_bound_signal_unlocked(
-        audit_confirm_flag_path(),
-        state,
-        expected_verdict="CLEAR",
-        label="Audit-confirm",
-    )
-
-
-def _read_audit_flag_unlocked() -> dict[str, Any] | None:
-    flag = audit_flag_path()
-    if not flag.is_file():
-        return None
-    try:
-        raw = json.loads(flag.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    return raw
-
-
-def _audit_fingerprint_matches_unlocked(state: GoalState) -> bool:
-    """True when the CLEAR flag's tree fingerprint still matches *state*'s tree.
-
-    Missing ``tree_fingerprint`` (pre-4.3.0 flags) is fail-closed (stale).
-    """
-    raw = _read_audit_flag_unlocked()
-    if raw is None:
-        return False
-    stored = str(raw.get("tree_fingerprint") or "")
-    if not stored:
-        logger.warning("Audit CLEAR missing tree_fingerprint; treating as stale")
-        return False
-    current = compute_tree_fingerprint(cwd=_fingerprint_cwd_for_state(state))
-    if stored != current:
-        logger.info(
-            "Audit tree fingerprint mismatch stored=%s current=%s",
-            stored[:16],
-            current[:16],
-        )
-        return False
-    return True
-
-
-def _read_audit_confirm_flag_unlocked() -> dict[str, Any] | None:
-    flag = audit_confirm_flag_path()
-    if not flag.is_file():
-        return None
-    try:
-        raw = json.loads(flag.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    return raw
-
-
-def _audit_confirm_fingerprint_matches_unlocked(state: GoalState) -> bool:
-    """True when the confirm CLEAR flag's tree fingerprint matches *state*."""
-    raw = _read_audit_confirm_flag_unlocked()
-    if raw is None:
-        return False
-    stored = str(raw.get("tree_fingerprint") or "")
-    if not stored:
-        logger.warning(
-            "Audit confirm CLEAR missing tree_fingerprint; treating as stale"
-        )
-        return False
-    current = compute_tree_fingerprint(cwd=_fingerprint_cwd_for_state(state))
-    if stored != current:
-        logger.info(
-            "Audit confirm tree fingerprint mismatch stored=%s current=%s",
-            stored[:16],
-            current[:16],
-        )
-        return False
-    return True
-
-
-def _has_bound_signal_unlocked(
-    flag: Path,
-    state: GoalState,
-    *,
-    expected_verdict: str,
-    label: str,
-) -> bool:
-    """True when *flag* is a hash-bound signal with *expected_verdict*."""
-    if not flag.is_file():
-        return False
-    try:
-        raw = json.loads(flag.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
-        try:
-            if flag.stat().st_size == 0:
-                logger.warning(
-                    "Legacy empty %s signal ignored; re-run parse", label.lower()
-                )
-        except OSError:
-            pass
-        return False
-    if not isinstance(raw, dict):
-        return False
-    expected = state.content_hash()
-    actual = str(raw.get("condition_hash", ""))
-    if actual != expected:
-        logger.warning(
-            "%s signal hash mismatch (stale/cross-goal); expected=%s got=%s",
-            label,
-            expected,
-            actual,
-        )
-        return False
-    verdict = str(raw.get("verdict", "")).upper()
-    if verdict != expected_verdict:
-        logger.warning(
-            "%s signal missing %s verdict (got %r)",
-            label,
-            expected_verdict,
-            verdict,
-        )
-        return False
-    return True

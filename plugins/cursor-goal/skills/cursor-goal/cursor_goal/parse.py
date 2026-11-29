@@ -122,24 +122,16 @@ def _extract_bool_flags(condition: str) -> tuple[bool | None, bool, str]:
     # Scan left-to-right so later flags override earlier ones.
     for match in re.finditer(r"--(?:allow-shell|deny-shell|force)\b", condition):
         token = match.group(0)
-        if token == "--allow-shell":  # nosec B105 — CLI flag, not a password
+        if token == "--allow-shell":  # nosec B105
             allow_shell = True
-        elif token == "--deny-shell":  # nosec B105 — CLI flag, not a password
+        elif token == "--deny-shell":  # nosec B105
             allow_shell = False
-        elif token == "--force":  # nosec B105 — CLI flag, not a password
+        elif token == "--force":  # nosec B105
             force = True
     remaining = _ALLOW_SHELL_FLAG.sub("", condition)
     remaining = _DENY_SHELL_FLAG.sub("", remaining)
     remaining = _FORCE_FLAG.sub("", remaining)
     return allow_shell, force, remaining
-
-
-def _truncate_shell_chain(candidate: str) -> str:
-    """Keep only the first segment before common shell chain operators."""
-    for sep in ("&&", "||", ";", "|"):
-        if sep in candidate:
-            return candidate.split(sep, 1)[0].strip()
-    return candidate
 
 
 def _shell_chain_in(candidate: str) -> bool:
@@ -168,7 +160,7 @@ def _extract_validation_hint(condition: str) -> tuple[str, str, str | None]:
             )
             logger.warning("%s (hint=%r)", warning, raw)
             return "", remaining, warning
-        return _truncate_shell_chain(raw), remaining, None
+        return raw, remaining, None
     return "", condition, None
 
 
@@ -183,42 +175,136 @@ def _normalize_condition(condition: str) -> str:
     return re.sub(r"\s+", " ", cleaned)
 
 
-def parse_raw(raw: str) -> dict[str, Any]:  # pylint: disable=too-many-branches
-    """Parse /cursor-goal (or leftover /goal) input into a JSON-serializable dict."""
-    text = raw.strip()
-    if not text:
-        raise ValueError('Usage: cursor-goal parse "<raw /cursor-goal input>"')
-
-    text = re.sub(r"^/(?:cursor-)?goal\s*", "", text, count=1)
-
+def _parse_blocked(text: str) -> dict[str, Any] | None:
+    """Return a blocked payload, or None when *text* is not the blocked command."""
     blocked_parts = text.split(None, 1)
-    if blocked_parts and blocked_parts[0].lower() == "blocked":
-        reason = blocked_parts[1].strip() if len(blocked_parts) > 1 else ""
-        if not reason:
-            raise ValueError('Usage: /cursor-goal blocked "<reason>"')
-        blocked: dict[str, Any] = {
-            "subcommand": "blocked",
-            "action": "blocked",
-            "condition": None,
-            "test_cmd": None,
-            "budget": None,
-            "reason": reason,
-        }
-        logger.info("Parsed subcommand=blocked reason=%r", reason)
-        return blocked
+    if not blocked_parts or blocked_parts[0].lower() != "blocked":
+        return None
+    reason = blocked_parts[1].strip() if len(blocked_parts) > 1 else ""
+    if not reason:
+        raise ValueError('Usage: /cursor-goal blocked "<reason>"')
+    logger.info("Parsed subcommand=blocked reason=%r", reason)
+    return {
+        "subcommand": "blocked",
+        "action": "blocked",
+        "condition": None,
+        "test_cmd": None,
+        "budget": None,
+        "reason": reason,
+    }
 
-    if text in SUBCOMMANDS:
-        action = "clear" if text in CLEAR_ALIASES else text
-        result: dict[str, Any] = {
-            "subcommand": text,
-            "action": action,
-            "condition": None,
-            "test_cmd": None,
-            "budget": None,
-        }
-        logger.info("Parsed subcommand=%s action=%s", text, action)
-        return result
 
+def _parse_named_subcommand(text: str) -> dict[str, Any] | None:
+    """Return a lifecycle subcommand payload, or None when *text* is a condition."""
+    if text not in SUBCOMMANDS:
+        return None
+    action = "clear" if text in CLEAR_ALIASES else text
+    logger.info("Parsed subcommand=%s action=%s", text, action)
+    return {
+        "subcommand": text,
+        "action": action,
+        "condition": None,
+        "test_cmd": None,
+        "budget": None,
+    }
+
+
+def _reject_out_of_range_budget(value: int, *, label: str) -> None:
+    """Raise ValueError when *value* is outside ``1..MAX_TURN_BUDGET``."""
+    if value < 1:
+        raise ValueError(f"{label} must be a positive integer, got {value}")
+    if value > MAX_TURN_BUDGET:
+        raise ValueError(f"{label} must be <= {MAX_TURN_BUDGET}, got {value}")
+
+
+def _checked_budgets(budget: int, wake_budget: int | None) -> tuple[int, int | None]:
+    """Clamp turn and optional wake budgets after range checks."""
+    _reject_out_of_range_budget(budget, label="Budget")
+    clamped = clamp_turn_budget(budget)
+    if wake_budget is None:
+        return clamped, None
+    _reject_out_of_range_budget(wake_budget, label="Wake budget")
+    return clamped, clamp_wake_budget(wake_budget)
+
+
+def _merge_condition_warning(warning: str | None, condition: str) -> str | None:
+    """Append a weak-condition warning when one applies."""
+    weak = weak_condition_warning(condition)
+    if not weak:
+        return warning
+    if warning:
+        return f"{warning}; {weak}"
+    return weak
+
+
+def _attach_shell_force(
+    result: dict[str, Any], allow_shell: bool | None, force: bool
+) -> None:
+    """Copy shell and force flags onto a create payload when set."""
+    if allow_shell is not None:
+        result["allow_shell"] = allow_shell
+    if force:
+        result["force"] = True
+
+
+def _attach_wake_workdir_warning(
+    result: dict[str, Any],
+    wake_budget: int | None,
+    workdir: str | None,
+    warning: str | None,
+) -> None:
+    """Copy optional wake, workdir, and warning fields onto a create payload."""
+    if wake_budget is not None:
+        result["wake_budget"] = wake_budget
+    if workdir is not None:
+        result["workdir"] = workdir
+    if warning:
+        result["warning"] = warning
+
+
+def _create_parse_result(
+    fields: tuple[str, str, int, int | None, str | None, bool | None, bool, str | None],
+) -> dict[str, Any]:
+    """Build the create-action payload and log the parsed fields."""
+    (
+        condition,
+        test_cmd,
+        budget,
+        wake_budget,
+        workdir,
+        allow_shell,
+        force,
+        warning,
+    ) = fields
+    result: dict[str, Any] = {
+        "subcommand": None,
+        "action": "create",
+        "condition": condition,
+        "test_cmd": test_cmd or None,
+        "budget": budget,
+    }
+    _attach_shell_force(result, allow_shell, force)
+    _attach_wake_workdir_warning(result, wake_budget, workdir, warning)
+    logged_test = redact_command(test_cmd) if test_cmd else ""
+    logger.info(
+        "Parsed create condition=%r test=%r budget=%s allow_shell=%s "
+        "force=%s wake_budget=%s workdir=%r warning=%s",
+        condition,
+        logged_test,
+        budget,
+        allow_shell,
+        force,
+        wake_budget,
+        workdir or "",
+        warning or "",
+    )
+    return result
+
+
+def _extract_create_fields(
+    text: str,
+) -> tuple[str, str, int, int | None, str | None, bool | None, bool, str | None]:
+    """Pull flags and the remaining condition from create-form input."""
     test_cmd, condition = _extract_test_flag(text)
     budget, condition = _extract_budget(condition)
     wake_budget, condition = _extract_wake_budget(condition)
@@ -228,59 +314,58 @@ def parse_raw(raw: str) -> dict[str, Any]:  # pylint: disable=too-many-branches
     if not test_cmd:
         test_cmd, condition, warning = _extract_validation_hint(condition)
     condition = _normalize_condition(condition)
-
-    if not condition:
-        raise ValueError(f"Could not extract a condition from: {raw}")
-    if budget < 1:
-        raise ValueError(f"Budget must be a positive integer, got {budget}")
-    if budget > MAX_TURN_BUDGET:
-        raise ValueError(f"Budget must be <= {MAX_TURN_BUDGET}, got {budget}")
-    budget = clamp_turn_budget(budget)
-    if wake_budget is not None:
-        if wake_budget < 1:
-            raise ValueError(
-                f"Wake budget must be a positive integer, got {wake_budget}"
-            )
-        if wake_budget > MAX_TURN_BUDGET:
-            raise ValueError(
-                f"Wake budget must be <= {MAX_TURN_BUDGET}, got {wake_budget}"
-            )
-        wake_budget = clamp_wake_budget(wake_budget)
-
-    weak = weak_condition_warning(condition)
-    if weak:
-        warning = f"{warning}; {weak}" if warning else weak
-
-    result = {
-        "subcommand": None,
-        "action": "create",
-        "condition": condition,
-        "test_cmd": test_cmd or None,
-        "budget": budget,
-    }
-    if allow_shell is not None:
-        result["allow_shell"] = allow_shell
-    if force:
-        result["force"] = True
-    if wake_budget is not None:
-        result["wake_budget"] = wake_budget
-    if workdir is not None:
-        result["workdir"] = workdir
-    if warning:
-        result["warning"] = warning
-    logger.info(
-        "Parsed create condition=%r test=%r budget=%s allow_shell=%s "
-        "force=%s wake_budget=%s workdir=%r warning=%s",
+    return (
         condition,
-        redact_command(test_cmd) if test_cmd else "",
+        test_cmd,
         budget,
+        wake_budget,
+        workdir,
         allow_shell,
         force,
-        wake_budget,
-        workdir or "",
-        warning or "",
+        warning,
     )
-    return result
+
+
+def parse_raw(raw: str) -> dict[str, Any]:
+    """Parse /cursor-goal (or leftover /goal) input into a JSON-serializable dict."""
+    text = raw.strip()
+    if not text:
+        raise ValueError('Usage: cursor-goal parse "<raw /cursor-goal input>"')
+
+    text = re.sub(r"^/(?:cursor-)?goal\s*", "", text, count=1)
+    blocked = _parse_blocked(text)
+    if blocked is not None:
+        return blocked
+    named = _parse_named_subcommand(text)
+    if named is not None:
+        return named
+
+    (
+        condition,
+        test_cmd,
+        budget,
+        wake_budget,
+        workdir,
+        allow_shell,
+        force,
+        warning,
+    ) = _extract_create_fields(text)
+    if not condition:
+        raise ValueError(f"Could not extract a condition from: {raw}")
+    budget, wake_budget = _checked_budgets(budget, wake_budget)
+    warning = _merge_condition_warning(warning, condition)
+    return _create_parse_result(
+        (
+            condition,
+            test_cmd,
+            budget,
+            wake_budget,
+            workdir,
+            allow_shell,
+            force,
+            warning,
+        )
+    )
 
 
 def cmd_parse(argv: list[str]) -> int:

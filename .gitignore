@@ -37,6 +37,7 @@ coverage.json
 htmlcov/
 *.cover
 .pylint.d/
+complexipy-results.json
 
 # --- Logs & OS junk ---
 # PowerShell writes this under cwd when LOCALAPPDATA is unset (install-smoke / Pester).

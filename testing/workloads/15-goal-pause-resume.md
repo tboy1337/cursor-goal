@@ -29,7 +29,7 @@ Then after a brief pause:
 3. User sends `/cursor-goal pause` — agent stops pursuit and saves state
 4. User sends `/cursor-goal resume` — agent continues from where it left off
 5. Agent completes migration and evaluates goal
-6. Subagent confirms logger migration is complete
+6. Agent reads `Audit scope:` from `manage status`, then `goal-auditor` CLEAR and `goal-evaluator` YES confirm the logger migration
 7. Agent marks goal as achieved
 
 ## Features Tested
@@ -45,8 +45,8 @@ Then after a brief pause:
 - `/cursor-goal pause` or `run_goal.py manage pause` in transcript
 - `/cursor-goal resume` or `run_goal.py manage resume` in transcript
 - `"status": "paused"` then back to `"pursuing"` in goal.json
-- Subagent "Evaluate goal completion" invoked after resume
-- `[goal] ✓ Goal achieved` on completion
+- `Audit scope:` from `manage status`; `goal-auditor` then `goal-evaluator` after resume
+- `[goal] Goal achieved` on completion
 
 ## Checkpoints Expected
 

@@ -5,8 +5,10 @@ from __future__ import annotations
 import ctypes
 import os
 import re
-import subprocess  # nosec B404 — Windows ACL via icacls only
+import subprocess
 import sys
+import threading
+from ctypes import wintypes
 from pathlib import Path
 
 from cursor_goal.logging_config import get_logger
@@ -18,6 +20,7 @@ logger = get_logger("cursor_goal.win_acl")
 HARDENED_PATHS: set[str] = set()
 # Paths where Windows ACL harden failed in a way that should fail doctor.
 ACL_HARDEN_FAILURES: dict[str, str] = {}
+_ACL_STATE_LOCK = threading.Lock()
 # Windows DOMAIN\user or local user for icacls — reject metacharacters.
 _WINDOWS_USERNAME_RE = re.compile(r"^[A-Za-z0-9._$\\-]+$")
 
@@ -58,6 +61,14 @@ def _windows_logon_name() -> str | None:
         get_user_name = windll.advapi32.GetUserNameW
     except AttributeError:
         return None
+    try:
+        get_user_name.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        get_user_name.restype = ctypes.c_int
+    except (AttributeError, TypeError):
+        logger.debug("GetUserNameW argtypes not assignable; using defaults")
     size = ctypes.c_ulong(256)
     buf = ctypes.create_unicode_buffer(size.value)
     try:
@@ -105,6 +116,85 @@ def _windows_os_identity() -> str | None:
         return None
 
 
+def _sid_libraries() -> tuple[ctypes.WinDLL, ctypes.WinDLL] | None:
+    """Bind advapi32/kernel32 SID helpers, or None when they are unavailable."""
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32.OpenProcessToken.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+    except (AttributeError, OSError, TypeError) as exc:
+        logger.debug("SID lookup unavailable: %s", exc)
+        return None
+    return advapi32, kernel32
+
+
+def _sid_text_from_token(
+    advapi32: ctypes.WinDLL, kernel32: ctypes.WinDLL, token: wintypes.HANDLE
+) -> str | None:
+    """Convert a process token to an ``S-`` SID string."""
+    needed = wintypes.DWORD(0)
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+    if needed.value <= 0:
+        return None
+    buf = ctypes.create_string_buffer(needed.value)
+    if not advapi32.GetTokenInformation(
+        token, 1, buf, needed.value, ctypes.byref(needed)
+    ):
+        return None
+    sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        wintypes.LPVOID,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    rendered = ctypes.c_wchar_p()
+    if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(rendered)):
+        return None
+    sid = rendered.value
+    kernel32.LocalFree(rendered)
+    if isinstance(sid, str) and sid.startswith("S-"):
+        return sid
+    return None
+
+
+def _current_user_sid() -> str | None:
+    """Return the current process token's SID, or None if it cannot be read."""
+    if os.name != "nt":
+        return None
+    bound = _sid_libraries()
+    if bound is None:
+        return None
+    advapi32, kernel32 = bound
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)
+    ):
+        return None
+    try:
+        return _sid_text_from_token(advapi32, kernel32, token)
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        logger.debug("SID lookup failed: %s", exc)
+        return None
+    finally:
+        kernel32.CloseHandle(token)
+
+
 def windows_username() -> str | None:
     """Best-effort current Windows username for icacls grants.
 
@@ -143,7 +233,8 @@ def acl_harden_disabled() -> bool:
 
 def record_acl_failure(path: Path, reason: str) -> None:
     key = str(path)
-    ACL_HARDEN_FAILURES[key] = reason
+    with _ACL_STATE_LOCK:
+        ACL_HARDEN_FAILURES[key] = reason
     logger.error("Windows ACL harden failure for %s: %s", path, reason)
 
 
@@ -154,6 +245,8 @@ def restore_windows_acl_inheritance(icacls: str, path: Path) -> None:
             [icacls, str(path), "/inheritance:e"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )
@@ -179,15 +272,95 @@ def restore_windows_acl_inheritance(icacls: str, path: Path) -> None:
     )
 
 
-def harden_windows_acl(path: Path, *, force: bool = False) -> bool:
-    """Best-effort private ACL via icacls (no hard deps).
+def _discard_cached_acl(path: Path, *, force: bool) -> bool:
+    """Drop a stale cache entry when *force* is set. True if already hardened."""
+    key = str(path)
+    with _ACL_STATE_LOCK:
+        if force:
+            HARDENED_PATHS.discard(key)
+        return key in HARDENED_PATHS
 
-    Tries ``/inheritance:r`` then grants the current user full control. If
-    inheritance strip fails, records a doctor hard-fail and returns ``False``
-    without marking the path hardened. If the grant fails after inheritance was
-    stripped, restores inheritance (``/inheritance:e``), records a doctor
-    hard-fail, and returns ``False``. ``CURSOR_GOAL_SKIP_ACL=1`` is
-    test/emergency-only.
+
+def _path_safe_for_icacls(path: Path) -> bool:
+    """False when *path* is a reparse point or trust cannot be checked."""
+    try:
+        from cursor_goal.path_trust import (  # isort: skip  # pylint: disable=import-outside-toplevel
+            path_has_symlink_or_reparse,
+        )
+
+        if path_has_symlink_or_reparse(path):
+            record_acl_failure(
+                path, "refusing icacls on a symlink/junction/reparse path"
+            )
+            return False
+    except (OSError, ValueError) as exc:
+        record_acl_failure(path, f"could not verify path trust before icacls: {exc}")
+        return False
+    return True
+
+
+def _icacls_grant_spec(path: Path) -> tuple[str, str, str] | None:
+    """Return ``(icacls, grant, user)`` or None after recording why."""
+    user = windows_username()
+    if not user:
+        record_acl_failure(path, "could not determine a safe Windows username")
+        return None
+    icacls = _pinned_icacls()
+    if not icacls:
+        record_acl_failure(
+            path,
+            "icacls.exe not found under %SystemRoot%\\System32 (PATH is not used)",
+        )
+        return None
+    sid = _current_user_sid()
+    principal = f"*{sid}" if sid else user
+    grant = f"{principal}:(OI)(CI)F" if path.is_dir() else f"{principal}:F"
+    return icacls, grant, user
+
+
+def _apply_icacls_harden(path: Path, icacls: str, grant: str, user: str) -> bool:
+    """Run one icacls strip+grant. Restore inheritance and return False on failure."""
+    try:
+        completed = subprocess.run(  # nosec B603
+            [icacls, str(path), "/inheritance:r", "/grant:r", grant],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        restore_windows_acl_inheritance(icacls, path)
+        record_acl_failure(path, f"icacls failed: {exc}")
+        return False
+    if completed.returncode != 0:
+        err = (completed.stderr or completed.stdout or "").strip()
+        detail = err[:200] or f"exit={completed.returncode}"
+        restore_windows_acl_inheritance(icacls, path)
+        record_acl_failure(path, f"icacls harden failed ({detail})")
+        return False
+    key = str(path)
+    with _ACL_STATE_LOCK:
+        ACL_HARDEN_FAILURES.pop(key, None)
+        HARDENED_PATHS.add(key)
+    logger.debug(
+        "Windows ACL hardened path=%s user=%s inheritance_stripped=%s",
+        path,
+        user,
+        True,
+    )
+    return True
+
+
+def harden_windows_acl(path: Path, *, force: bool = False) -> bool:
+    """Best-effort private ACL via one icacls call (no hard deps).
+
+    ``/inheritance:r`` and ``/grant:r`` run together. The grant principal is
+    the process token SID (``*S-...``) when Windows returns one, otherwise the
+    current username. A failed call restores inheritance (``/inheritance:e``),
+    records a doctor hard-fail, and returns ``False`` without caching the path.
+    ``CURSOR_GOAL_SKIP_ACL=1`` is test/emergency-only.
 
     Returns ``True`` when harden succeeded, was skipped (non-Windows / SKIP_ACL),
     or was already hardened this process (unless *force*). Returns ``False`` when
@@ -195,78 +368,17 @@ def harden_windows_acl(path: Path, *, force: bool = False) -> bool:
     """
     if os.name != "nt" or acl_harden_disabled():
         return True
-    key = str(path)
-    if force:
-        HARDENED_PATHS.discard(key)
-    if key in HARDENED_PATHS:
+    if _discard_cached_acl(path, force=force):
         return True
-    user = windows_username()
-    if not user:
-        record_acl_failure(path, "could not determine a safe Windows username")
+    if not _path_safe_for_icacls(path):
         return False
-    icacls = _pinned_icacls()
-    if not icacls:
-        record_acl_failure(
-            path,
-            "icacls.exe not found under %SystemRoot%\\System32 (PATH is not used)",
-        )
+    spec = _icacls_grant_spec(path)
+    if spec is None:
         return False
-    grant = f"{user}:(OI)(CI)F" if path.is_dir() else f"{user}:F"
-    inheritance_stripped = False
-    try:
-        strip = subprocess.run(  # nosec B603
-            [icacls, str(path), "/inheritance:r"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if strip.returncode != 0:
-            err = (strip.stderr or strip.stdout or "").strip()
-            detail = err[:200] or f"exit={strip.returncode}"
-            record_acl_failure(
-                path,
-                f"inheritance strip failed ({detail})",
-            )
-            return False
-        inheritance_stripped = True
-        completed = subprocess.run(  # nosec B603
-            [icacls, str(path), "/grant:r", grant],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        if inheritance_stripped:
-            restore_windows_acl_inheritance(icacls, path)
-            record_acl_failure(
-                path,
-                f"inheritance stripped but grant raised: {exc}",
-            )
-        else:
-            record_acl_failure(path, f"icacls failed: {exc}")
-        return False
-    if completed.returncode != 0:
-        err = (completed.stderr or completed.stdout or "").strip()
-        detail = err[:200] or f"exit={completed.returncode}"
-        restore_windows_acl_inheritance(icacls, path)
-        record_acl_failure(
-            path,
-            f"inheritance stripped but grant failed ({detail})",
-        )
-        return False
-    ACL_HARDEN_FAILURES.pop(key, None)
-    HARDENED_PATHS.add(key)
-    logger.debug(
-        "Windows ACL hardened path=%s user=%s inheritance_stripped=%s",
-        path,
-        user,
-        inheritance_stripped,
-    )
-    return True
+    return _apply_icacls_harden(path, spec[0], spec[1], spec[2])
 
 
 def failure_reason(path: Path) -> str | None:
     """Return recorded ACL harden failure reason for *path*, if any."""
-    return ACL_HARDEN_FAILURES.get(str(path))
+    with _ACL_STATE_LOCK:
+        return ACL_HARDEN_FAILURES.get(str(path))

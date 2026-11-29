@@ -259,6 +259,7 @@ FEATURES = {
         name="Goal state initialization",
         pattern=re.compile(
             r'goal-manage\.sh\s+create'
+            r'|run_goal\.py\s+manage\s+create'
             r'|\[goal\]\s+Goal created'
             r'|"status":\s*"pursuing"',
             re.IGNORECASE,
@@ -271,6 +272,10 @@ FEATURES = {
         pattern=re.compile(
             r'Evaluate goal completion'
             r'|Evaluate whether.*goal.*achieved'
+            r'|goal-evaluator'
+            r'|goal-auditor'
+            r'|eval\s+parse-result'
+            r'|eval\s+parse-audit'
             r'|YES:\s*.+'
             r'|NO:\s*.+remain',
             re.IGNORECASE,
@@ -307,6 +312,7 @@ FEATURES = {
         name="Goal completion marking",
         pattern=re.compile(
             r'goal-manage\.sh\s+done'
+            r'|run_goal\.py\s+manage\s+done'
             r'|\[goal\].*Goal achieved'
             r'|"status":\s*"achieved"',
             re.IGNORECASE,
@@ -321,6 +327,8 @@ FEATURES = {
             r'|/(?:cursor-)?goal\s+resume'
             r'|goal-manage\.sh\s+pause'
             r'|goal-manage\.sh\s+resume'
+            r'|run_goal\.py\s+manage\s+pause'
+            r'|run_goal\.py\s+manage\s+resume'
             r'|"status":\s*"paused"',
             re.IGNORECASE,
         ),
@@ -331,7 +339,8 @@ FEATURES = {
         name="Natural language condition parsing",
         pattern=re.compile(
             r'/(?:cursor-)?goal\s+(?!.*--test)(?!.*--budget)[^\n]+'
-            r'|goal-manage\.sh\s+create\s+(?!.*--test)',
+            r'|goal-manage\.sh\s+create\s+(?!.*--test)'
+            r'|run_goal\.py\s+manage\s+create\s+(?!.*--test)',
             re.IGNORECASE,
         ),
         min_samples=5,
@@ -361,7 +370,8 @@ FEATURES = {
         name="Goal clear/cancel",
         pattern=re.compile(
             r'/(?:cursor-)?goal\s+(clear|cancel|stop|reset)'
-            r'|goal-manage\.sh\s+(clear|cancel|reset)',
+            r'|goal-manage\.sh\s+(clear|cancel|reset)'
+            r'|run_goal\.py\s+manage\s+(clear|cancel)',
             re.IGNORECASE,
         ),
         min_samples=5,
@@ -418,8 +428,9 @@ WORKLOAD_FEATURES = {
     "22-goal-backlog-drain": ["F11", "F12", "F13b", "F15", "F19", "F20", "F22", "F23"],
     "23-goal-concurrent-eval": ["F11", "F12", "F13", "F16", "F17", "F19", "F20"],
     "24-goal-natural-vague-to-specific": ["F11", "F12", "F15", "F19", "F20"],
-    # Pre-fix JSONL samples: F19 excluded (used generalPurpose before fix)
-    # F22 excluded from video-production-full (known self-assessment in cycles 3-4)
+    # Historical samples on disk (pre-v5 goal-manage.sh / generalPurpose).
+    # F19 excluded (used generalPurpose before the goal-evaluator fix).
+    # F22 excluded from video-production-full (known self-assessment in cycles 3-4).
     "goal-video-production-full.jsonl": ["F11", "F12", "F13", "F13a", "F13b", "F20", "F21", "F23"],
     "goal-website-cards.jsonl": ["F11", "F12", "F13b", "F20", "F21", "F22", "F23"],
     "goal-en-subtitle-fix.jsonl": ["F11", "F12", "F13b", "F20", "F21", "F22", "F23"],
@@ -499,7 +510,7 @@ if __name__ == "__main__":
         sys.exit(1)
 
     filepath = sys.argv[1]
-    workload_id = sys.argv[2] if len(sys.argv) > 2 else "12-goal-with-test"
+    workload_id = sys.argv[2] if len(sys.argv) > 2 else filepath.replace("\\", "/").rsplit("/", 1)[-1]
 
     with open(filepath, "r") as f:
         transcript = f.read()
