@@ -85,8 +85,8 @@ max-statements = 60
 min-public-methods = 0
 
 [IMPORTS]
-# fcntl is Unix-only; imported only on non-Windows lock paths.
-ignored-modules = fcntl
+# fcntl is Unix-only; msvcrt is Windows-only. Each is imported only on its OS.
+ignored-modules = fcntl,msvcrt
 allow-reexport-from-package = no
 known-third-party =
 

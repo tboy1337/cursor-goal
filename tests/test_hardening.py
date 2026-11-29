@@ -1995,15 +1995,23 @@ def test_harden_windows_acl_real_icacls_and_get_acl(
 def test_harden_windows_acl_skip_leaves_inheritance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CURSOR_GOAL_SKIP_ACL must not strip inheritance."""
-    from cursor_goal.win_acl import harden_windows_acl
+    """CURSOR_GOAL_SKIP_ACL must not call icacls."""
+    from cursor_goal import win_acl
 
     monkeypatch.setenv("CURSOR_GOAL_SKIP_ACL", "1")
     target = tmp_path / "acl-skipped"
     target.mkdir()
-    assert harden_windows_acl(target, force=True) is True
-    report = _icacls_stdout(target)
-    assert "(I)" in report
+    calls: list[str] = []
+    real_run = win_acl.subprocess.run
+
+    def spy(argv: object, *args: object, **kwargs: object) -> object:
+        if isinstance(argv, (list, tuple)):
+            calls.append(" ".join(str(part) for part in argv))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(win_acl.subprocess, "run", spy)
+    assert win_acl.harden_windows_acl(target, force=True) is True
+    assert all("icacls" not in call.lower() for call in calls)
 
 
 def test_read_text_capped_rejects_symlink_and_special(
