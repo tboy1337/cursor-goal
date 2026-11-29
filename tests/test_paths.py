@@ -104,6 +104,17 @@ def test_run_goal_invocation_quotes_windows_exe(
     assert "status" in inv
 
 
+def test_windows_shell_token_keeps_raw_text_when_path_flavor_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(_token: str) -> Path:
+        raise NotImplementedError("flavor")
+
+    monkeypatch.setattr(paths_mod, "Path", boom)
+    token = r"C:\Program Files\Python\python.exe"
+    assert paths_mod._windows_shell_token(token) == token
+
+
 def test_run_goal_invocation_quotes_posix_exe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

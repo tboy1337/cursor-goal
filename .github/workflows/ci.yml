@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   harness:
-    name: Python harness
+    name: Linux pytest (${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

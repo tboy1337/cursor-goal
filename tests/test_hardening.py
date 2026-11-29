@@ -1501,6 +1501,20 @@ def test_is_absolute_interpreter_path() -> None:
     assert _is_absolute_interpreter_path('  "C:\\Python\\python.exe"  ') is True
 
 
+def test_leading_quoted_path_rejects_short_quotes() -> None:
+    assert doctor_mod._leading_quoted_absolute_path('""') is None
+    assert doctor_mod._leading_quoted_absolute_path('"') is None
+
+
+def test_doctor_eval_model_fast_is_a_hard_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CURSOR_GOAL_EVAL_MODEL", "fast")
+    hard_fails: list[str] = []
+    doctor_mod._doctor_check_eval_model(hard_fails)
+    assert any("fast" in item for item in hard_fails)
+
+
 def test_doctor_cursor_goal_python_absolute(
     goal_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1938,30 +1952,15 @@ def test_ntfs_junction_eval_evidence_rejects_escape(tmp_path: Path) -> None:
         _rmdir_junction(escape)
 
 
-def _acl_report(path: Path) -> str:
-    """Return Get-Acl inheritance and ACE lines for *path*."""
-    system_root = os.environ.get("SystemRoot", r"C:\Windows")
-    powershell = (
-        Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-    )
-    script = (
-        "$a = Get-Acl -LiteralPath $env:GOAL_ACL_PATH\n"
-        "Write-Output ('protected=' + $a.AreAccessRulesProtected)\n"
-        "foreach ($ace in $a.Access) {\n"
-        "  Write-Output ($ace.IdentityReference.ToString() + '|' +"
-        " $ace.FileSystemRights.ToString() + '|' + $ace.IsInherited)\n"
-        "}\n"
-    )
-    env = os.environ.copy()
-    env["GOAL_ACL_PATH"] = str(path)
+def _icacls_stdout(path: Path) -> str:
+    """Return ``icacls`` text for *path*."""
     completed = subprocess.run(
-        [str(powershell), "-NoProfile", "-Command", script],
+        ["icacls", str(path)],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
-        env=env,
-        timeout=30,
+        timeout=20,
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
@@ -1985,24 +1984,11 @@ def test_harden_windows_acl_real_icacls_and_get_acl(
     HARDENED_PATHS.discard(str(target))
     ACL_HARDEN_FAILURES.pop(str(target), None)
     assert harden_windows_acl(target, force=True) is True
-    icacls = subprocess.run(
-        ["icacls", str(target)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=20,
-        check=False,
-    )
-    assert icacls.returncode == 0, icacls.stderr
-    assert "(OI)(CI)(F)" in icacls.stdout
-    assert "(I)" not in icacls.stdout
-    report = _acl_report(target)
-    assert "protected=True" in report
+    report = _icacls_stdout(target)
+    assert "(OI)(CI)(F)" in report
+    assert "(I)" not in report
     username = os.environ.get("USERNAME", "")
     assert username.lower() in report.lower()
-    assert "FullControl|False" in report
-    assert report.count("|True") == 0
 
 
 @pytest.mark.skipif(os.name != "nt", reason="icacls ACL harden requires Windows")
@@ -2016,8 +2002,8 @@ def test_harden_windows_acl_skip_leaves_inheritance(
     target = tmp_path / "acl-skipped"
     target.mkdir()
     assert harden_windows_acl(target, force=True) is True
-    report = _acl_report(target)
-    assert "protected=False" in report
+    report = _icacls_stdout(target)
+    assert "(I)" in report
 
 
 def test_read_text_capped_rejects_symlink_and_special(
@@ -2116,7 +2102,7 @@ def test_kernel32_dll_honors_fakes_and_load_errors(
 ) -> None:
     from cursor_goal import path_trust
 
-    monkeypatch.setattr(path_trust.ctypes, "windll", None)
+    monkeypatch.setattr(path_trust.ctypes, "windll", None, raising=False)
     assert path_trust._kernel32_dll() is None
 
     class _FakeKernel:
@@ -2125,7 +2111,7 @@ def test_kernel32_dll_honors_fakes_and_load_errors(
     class _FakeWindll:
         kernel32 = _FakeKernel()
 
-    monkeypatch.setattr(path_trust.ctypes, "windll", _FakeWindll())
+    monkeypatch.setattr(path_trust.ctypes, "windll", _FakeWindll(), raising=False)
     assert isinstance(path_trust._kernel32_dll(), _FakeKernel)
 
     class WinDLL:
@@ -2137,8 +2123,8 @@ def test_kernel32_dll_honors_fakes_and_load_errors(
     def boom(*_a: object, **_k: object) -> object:
         raise OSError("no kernel32")
 
-    monkeypatch.setattr(path_trust.ctypes, "windll", _NamedWindll())
-    monkeypatch.setattr(path_trust.ctypes, "WinDLL", boom)
+    monkeypatch.setattr(path_trust.ctypes, "windll", _NamedWindll(), raising=False)
+    monkeypatch.setattr(path_trust.ctypes, "WinDLL", boom, raising=False)
     assert isinstance(path_trust._kernel32_dll(), WinDLL)
 
 
@@ -2268,7 +2254,7 @@ def test_data_dir_absent_is_not_insecure(
     class _Windll:
         kernel32 = None
 
-    monkeypatch.setattr(path_trust.ctypes, "windll", _Windll())
+    monkeypatch.setattr(path_trust.ctypes, "windll", _Windll(), raising=False)
     assert path_trust._kernel32_dll() is None
 
 

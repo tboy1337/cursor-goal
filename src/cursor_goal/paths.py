@@ -63,6 +63,20 @@ def run_goal_script() -> Path:
     return skill_root() / "scripts" / "run_goal.py"
 
 
+def _windows_shell_token(token: str) -> str:
+    """Return *token* rendered for Windows shell quoting.
+
+    ``Path`` follows the live ``os.name``. Python 3.11 and 3.12 raise
+    ``NotImplementedError`` for ``WindowsPath`` when a POSIX test sets
+    ``os.name`` to ``nt``. The raw token is already the interpreter path.
+    """
+    try:
+        return str(Path(token))
+    except NotImplementedError:
+        logger.debug("Skipping WindowsPath render for shell token %s", token)
+        return token
+
+
 def python_invocation() -> list[str]:
     """Preferred interpreter argv prefix for Shell commands.
 
@@ -78,7 +92,7 @@ def python_invocation() -> list[str]:
     return ["python3", "-u"]
 
 
-def quote_for_shell(path: Path) -> str:
+def quote_for_shell(path: Path | str) -> str:
     """Quote *path* for the current platform's typical agent shell."""
     text = str(path)
     if os.name == "nt":
@@ -100,7 +114,7 @@ def run_goal_invocation(*args: str) -> str:
         if token == unbuffered or token in {"py", "-3", "python3", "python"}:
             quoted_py.append(token)
         elif os.name == "nt" and (":" in token or "\\" in token or "/" in token):
-            quoted_py.append(quote_for_shell(Path(token)))
+            quoted_py.append(quote_for_shell(_windows_shell_token(token)))
         elif token.startswith("/") or token.startswith("~"):
             # Path() follows the live os.name. On 3.11 and 3.12 that cannot
             # build a posix path while the process is running on Windows.

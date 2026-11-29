@@ -1234,6 +1234,23 @@ def test_atomic_write_text_roundtrip(goal_home: Path) -> None:
     assert path.read_text(encoding="utf-8") == "payload\n"
 
 
+def test_replace_private_temp_reraises_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cursor_goal.state import _replace_private_temp
+
+    target = tmp_path / "goal.json"
+    tmp = tmp_path / "goal.json.tmp"
+    tmp.write_text("x", encoding="utf-8")
+
+    def boom(_self: Path, _dest: Path) -> None:
+        raise PermissionError("busy")
+
+    monkeypatch.setattr(Path, "replace", boom)
+    with pytest.raises(PermissionError, match="busy"):
+        _replace_private_temp(tmp, target)
+
+
 def test_atomic_write_cleans_tmp_on_failure(
     goal_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

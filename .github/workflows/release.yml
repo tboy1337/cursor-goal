@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   unix-gate:
-    name: Unix verify and smoke
+    name: Linux verify and smoke
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

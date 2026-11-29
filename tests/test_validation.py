@@ -623,10 +623,43 @@ def test_kill_tree_ignores_missing_pid() -> None:
     _kill_validation_tree(_as_proc(_FakeProc(pid=0)))
 
 
+def test_taskkill_missing_binary_returns_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(validation_mod, "windows_system_root_file", lambda *_a: None)
+    assert validation_mod._taskkill_validation_tree(123) is False
+
+
+def test_execute_validation_refuses_direct_bat() -> None:
+    plan = validation_mod._ValidationPlan(
+        mode="argv", run_args=["helper.bat"], use_shell=False
+    )
+    result = validation_mod._execute_validation(plan, timeout_sec=5, cwd=None, env={})
+    assert result.exit_code == 1
+    assert ".bat" in result.output
+
+
+def test_env_allow_prefix_windows_matches_case_insensitively() -> None:
+    assert _env_allow_prefix("cursor_goal_data", windows=True) is True
+    assert _env_allow_prefix("not-allowed", windows=True) is False
+
+
+def test_pinned_comspec_win32_join(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    system = tmp_path / "Windows"
+    cmd = system / "System32" / "cmd.exe"
+    cmd.parent.mkdir(parents=True)
+    cmd.write_text("", encoding="utf-8")
+    monkeypatch.setattr(validation_mod.sys, "platform", "win32")
+    assert _pinned_windows_comspec({"SystemRoot": str(system)}) == str(cmd)
+
+
 def test_kill_tree_windows_taskkill(monkeypatch: pytest.MonkeyPatch) -> None:
+    taskkill = Path("taskkill.exe")
     monkeypatch.setattr(os, "name", "nt")
     monkeypatch.setattr(
-        validation_mod, "windows_system_root_file", lambda *_a: Path("taskkill.exe")
+        validation_mod, "windows_system_root_file", lambda *_a: taskkill
     )
     monkeypatch.setattr(
         validation_mod.subprocess,

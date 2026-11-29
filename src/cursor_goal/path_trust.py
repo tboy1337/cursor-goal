@@ -152,9 +152,11 @@ def normalize_workdir(raw: str, *, jail_root: Path | None = None) -> str:
     text = raw.strip()
     if not text:
         return ""
-    path = Path(text).expanduser()
-    if not path.is_absolute():
-        path = Path.cwd() / path
+    # Host path class: Path() follows live os.name and cannot build a
+    # WindowsPath on Python 3.11/3.12 when tests mock nt on POSIX.
+    path = native_path(text)
+    if not path_str_is_absolute(str(path)):
+        path = native_path(os.getcwd()) / path
     if path_has_symlink_or_reparse(path):
         raise ValueError(
             f"workdir must not be a symlink, junction, or reparse point: {path}"
@@ -166,7 +168,9 @@ def normalize_workdir(raw: str, *, jail_root: Path | None = None) -> str:
     if not resolved.is_dir():
         raise ValueError(f"workdir is not a directory: {resolved}")
     if not allow_any_workdir():
-        root = (jail_root if jail_root is not None else Path.cwd()).resolve()
+        root = (
+            jail_root if jail_root is not None else native_path(os.getcwd())
+        ).resolve()
         if not resolved.is_relative_to(root):
             raise ValueError(
                 f"workdir must be under {root} "
@@ -184,7 +188,7 @@ def assert_workdir_usable(workdir: str) -> str:
     text = workdir.strip()
     if not text:
         return ""
-    path = Path(text).expanduser()
+    path = native_path(text)
     if path_has_symlink_or_reparse(path):
         raise ValueError(
             f"workdir must not be a symlink, junction, or reparse point: {path}"
