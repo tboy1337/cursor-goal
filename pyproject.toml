@@ -35,6 +35,7 @@ optional-dependencies.dev = [
   "pylint",
   "pyproject-fmt",
   "pytest",
+  "pytest-asyncio",
   "pytest-cov",
   "pytest-mock",
   "pytest-timeout",
