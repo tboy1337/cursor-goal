@@ -2,7 +2,7 @@
 
 Checklist for cutting a tagged GitHub Release (`vX.Y.Z`).
 
-Current package version is **5.1.12**. The public GitHub tag for this release is **`v5.1.12`**. After tagging, the install doc pin works with `git clone --branch v5.1.12`.
+Current package version is **5.1.13**. The public GitHub tag for this release is **`v5.1.13`**. After tagging, the install doc pin works with `git clone --branch v5.1.13`.
 
 ## Manual Cursor IDE smoke (before pushing a version bump)
 

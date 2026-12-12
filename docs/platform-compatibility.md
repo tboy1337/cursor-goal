@@ -22,6 +22,7 @@ Also: [known-limitations.md](known-limitations.md) · [troubleshooting.md](troub
 .cursor/agents/goal-evaluator.md   → ~/.cursor/agents/goal-evaluator.md
 .cursor/agents/goal-auditor.md     → ~/.cursor/agents/goal-auditor.md
 .cursor/skills/cursor-goal/SKILL.md       → ~/.cursor/skills/cursor-goal/SKILL.md
+.cursor/skills/cursor-goal/references/*   → ~/.cursor/skills/cursor-goal/references/
 .cursor/skills/cursor-goal/scripts/*      → ~/.cursor/skills/cursor-goal/scripts/
 src/cursor_goal/                   → ~/.cursor/skills/cursor-goal/cursor_goal/
 ~/.cursor/hooks.json               → stop, subagentStop (matcher: goal-evaluator and goal-auditor)

@@ -138,6 +138,10 @@ install_skill_files() {
     log_error "SKILL.md not found under $SOURCE_SKILL"
     exit 1
   fi
+  if [ ! -d "${SOURCE_SKILL}/references" ]; then
+    log_error "references/ not found under $SOURCE_SKILL"
+    exit 1
+  fi
   if [ ! -f "$SOURCE_AGENT" ]; then
     log_error "Required agent not found: $SOURCE_AGENT"
     exit 1
@@ -169,6 +173,8 @@ install_skill_files() {
   cp -R "$SOURCE_PKG" "${INSTALL_DIR}/cursor_goal"
   find "${INSTALL_DIR}/cursor_goal" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
   cp "${SOURCE_SKILL}/SKILL.md" "${INSTALL_DIR}/SKILL.md"
+  rm -rf "${INSTALL_DIR}/references"
+  cp -R "${SOURCE_SKILL}/references" "${INSTALL_DIR}/references"
   cp "${SOURCE_SKILL}/scripts/stop_hook.py" "${INSTALL_DIR}/scripts/stop_hook.py"
   cp "${SOURCE_SKILL}/scripts/run_goal.py" "${INSTALL_DIR}/scripts/run_goal.py"
   if [ -f "${SOURCE_SKILL}/scripts/wake_loop.sh" ]; then

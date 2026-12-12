@@ -40,6 +40,7 @@ After a successful install, **restart Cursor** (or reload hooks) so `hooks.json`
 | Path | Purpose |
 |------|---------|
 | `~/.cursor/skills/cursor-goal/SKILL.md` | Agent skill protocol |
+| `~/.cursor/skills/cursor-goal/references/` | Protocol detail linked from `SKILL.md` (harness commands, audit/evaluate, wake, hooks, failure modes) |
 | `~/.cursor/skills/cursor-goal/cursor_goal/` | Python package (vendored) |
 | `~/.cursor/skills/cursor-goal/scripts/run_goal.py` | CLI entry for agents |
 | `~/.cursor/skills/cursor-goal/scripts/stop_hook.py` | Cursor stop hook |
@@ -66,10 +67,10 @@ On upgrade, the previous skill tree (including a leftover `~/.cursor/skills/goal
 
 ### Install from a tagged release
 
-Package version **5.1.12** pins the clone branch below. Use it when tag `v5.1.12` exists on [GitHub Releases](https://github.com/tboy1337/cursor-goal/releases). If `git clone --branch` fails, clone `main` with the Quick install steps above ([release.md](release.md)).
+Package version **5.1.13** pins the clone branch below. Use it when tag `v5.1.13` exists on [GitHub Releases](https://github.com/tboy1337/cursor-goal/releases). If `git clone --branch` fails, clone `main` with the Quick install steps above ([release.md](release.md)).
 
 ```bash
-git clone --branch v5.1.12 https://github.com/tboy1337/cursor-goal.git
+git clone --branch v5.1.13 https://github.com/tboy1337/cursor-goal.git
 cd cursor-goal
 ./scripts/install-goal.sh   # or install-goal.ps1 on Windows
 ```

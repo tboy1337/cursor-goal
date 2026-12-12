@@ -317,6 +317,11 @@ Describe 'Invoke-GoalInstall' {
         $installDir = Join-Path $TempHome '.cursor\skills\cursor-goal'
         Test-Path (Join-Path $installDir 'cursor_goal\__init__.py') | Should -BeTrue
         Test-Path (Join-Path $installDir 'SKILL.md') | Should -BeTrue
+        Test-Path (Join-Path $installDir 'references\harness.md') | Should -BeTrue
+        Test-Path (Join-Path $installDir 'references\work-cycle.md') | Should -BeTrue
+        Test-Path (Join-Path $installDir 'references\wake.md') | Should -BeTrue
+        Test-Path (Join-Path $installDir 'references\continuation.md') | Should -BeTrue
+        Test-Path (Join-Path $installDir 'references\failure-modes.md') | Should -BeTrue
         Test-Path (Join-Path $installDir 'scripts\stop_hook.py') | Should -BeTrue
         Test-Path (Join-Path $installDir 'scripts\stop_hook.cmd') | Should -BeTrue
         Test-Path (Join-Path $installDir 'scripts\run_goal.py') | Should -BeTrue
@@ -471,6 +476,7 @@ Describe 'Invoke-GoalInstall' {
         Set-Content -Path (Join-Path $partial 'src\cursor_goal\__init__.py') -Value '__version__ = "0.0.0"'
         New-Item -ItemType Directory -Force -Path (Join-Path $partial '.cursor\skills\cursor-goal') | Out-Null
         Set-Content -Path (Join-Path $partial '.cursor\skills\cursor-goal\SKILL.md') -Value 'skill'
+        New-Item -ItemType Directory -Force -Path (Join-Path $partial '.cursor\skills\cursor-goal\references') | Out-Null
         New-Item -ItemType Directory -Force -Path (Join-Path $partial '.cursor\agents') | Out-Null
         Set-Content -Path (Join-Path $partial '.cursor\agents\goal-evaluator.md') -Value 'eval'
         Set-Content -Path (Join-Path $partial '.cursor\agents\goal-auditor.md') -Value 'audit'
@@ -484,6 +490,7 @@ Describe 'Invoke-GoalInstall' {
         Set-Content -Path (Join-Path $partial 'src\cursor_goal\__init__.py') -Value '__version__ = "0.0.0"'
         New-Item -ItemType Directory -Force -Path (Join-Path $partial '.cursor\skills\cursor-goal') | Out-Null
         Set-Content -Path (Join-Path $partial '.cursor\skills\cursor-goal\SKILL.md') -Value 'skill'
+        New-Item -ItemType Directory -Force -Path (Join-Path $partial '.cursor\skills\cursor-goal\references') | Out-Null
         New-Item -ItemType Directory -Force -Path (Join-Path $partial '.cursor\agents') | Out-Null
         Set-Content -Path (Join-Path $partial '.cursor\agents\goalKeeper.md') -Value 'keeper'
         Set-Content -Path (Join-Path $partial '.cursor\agents\goal-auditor.md') -Value 'audit'
@@ -497,9 +504,24 @@ Describe 'Invoke-GoalInstall' {
         Set-Content -Path (Join-Path $partial 'src\cursor_goal\__init__.py') -Value '__version__ = "0.0.0"'
         New-Item -ItemType Directory -Force -Path (Join-Path $partial '.cursor\skills\cursor-goal') | Out-Null
         Set-Content -Path (Join-Path $partial '.cursor\skills\cursor-goal\SKILL.md') -Value 'skill'
+        New-Item -ItemType Directory -Force -Path (Join-Path $partial '.cursor\skills\cursor-goal\references') | Out-Null
         New-Item -ItemType Directory -Force -Path (Join-Path $partial '.cursor\agents') | Out-Null
         Set-Content -Path (Join-Path $partial '.cursor\agents\goalKeeper.md') -Value 'keeper'
         Set-Content -Path (Join-Path $partial '.cursor\agents\goal-evaluator.md') -Value 'eval'
+        $code = Invoke-GoalInstall -HomeDir $TempHome -RepoRoot $partial -Python (Find-GoalPython)
+        $code | Should -Be 1
+    }
+
+    It 'returns 1 when references directory is missing' {
+        $partial = Join-Path $TempHome 'no-refs'
+        New-Item -ItemType Directory -Force -Path (Join-Path $partial 'src\cursor_goal') | Out-Null
+        Set-Content -Path (Join-Path $partial 'src\cursor_goal\__init__.py') -Value '__version__ = "0.0.0"'
+        New-Item -ItemType Directory -Force -Path (Join-Path $partial '.cursor\skills\cursor-goal') | Out-Null
+        Set-Content -Path (Join-Path $partial '.cursor\skills\cursor-goal\SKILL.md') -Value 'skill'
+        New-Item -ItemType Directory -Force -Path (Join-Path $partial '.cursor\agents') | Out-Null
+        Set-Content -Path (Join-Path $partial '.cursor\agents\goalKeeper.md') -Value 'keeper'
+        Set-Content -Path (Join-Path $partial '.cursor\agents\goal-evaluator.md') -Value 'eval'
+        Set-Content -Path (Join-Path $partial '.cursor\agents\goal-auditor.md') -Value 'audit'
         $code = Invoke-GoalInstall -HomeDir $TempHome -RepoRoot $partial -Python (Find-GoalPython)
         $code | Should -Be 1
     }

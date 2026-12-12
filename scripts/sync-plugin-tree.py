@@ -4,7 +4,7 @@
 
 Source of truth:
   - src/cursor_goal/
-  - .cursor/skills/cursor-goal/ (SKILL.md + scripts)
+  - .cursor/skills/cursor-goal/ (SKILL.md, references/, scripts)
   - .cursor/agents/
 
 Generated:
@@ -83,6 +83,10 @@ def write_plugin(root: Path) -> Path:
     _clear_dir(manifest_dir)
 
     shutil.copy2(skill_src / "SKILL.md", skill_dest / "SKILL.md")
+    refs_src = skill_src / "references"
+    if not refs_src.is_dir():
+        raise SystemExit(f"references/ not found under {skill_src}")
+    _copy_tree(refs_src, skill_dest / "references")
     for script_name in (
         "run_goal.py",
         "stop_hook.py",

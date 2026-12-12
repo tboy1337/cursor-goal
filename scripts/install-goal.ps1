@@ -595,6 +595,10 @@ function Invoke-GoalInstall {
         Write-GoalErr "SKILL.md not found under $sourceSkill"
         return 1
     }
+    if (-not (Test-Path -LiteralPath (Join-Path $sourceSkill "references") -PathType Container)) {
+        Write-GoalErr "references/ not found under $sourceSkill"
+        return 1
+    }
     if (-not (Test-Path -LiteralPath $sourceAgent)) {
         Write-GoalErr "Required agent not found: $sourceAgent"
         return 1
@@ -640,6 +644,11 @@ function Invoke-GoalInstall {
     Get-ChildItem -LiteralPath $targetPkg -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
     Copy-Item -LiteralPath (Join-Path $sourceSkill "SKILL.md") -Destination (Join-Path $installDir "SKILL.md") -Force
+    $destRefs = Join-Path $installDir "references"
+    if (Test-Path -LiteralPath $destRefs) {
+        Remove-Item -LiteralPath $destRefs -Recurse -Force
+    }
+    Copy-Item -LiteralPath (Join-Path $sourceSkill "references") -Destination $destRefs -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $sourceSkill "scripts\stop_hook.py") -Destination (Join-Path $installDir "scripts\stop_hook.py") -Force
     Copy-Item -LiteralPath (Join-Path $sourceSkill "scripts\run_goal.py") -Destination (Join-Path $installDir "scripts\run_goal.py") -Force
     if (Test-Path -LiteralPath (Join-Path $sourceSkill "scripts\wake_loop.sh")) {

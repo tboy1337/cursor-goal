@@ -12,7 +12,7 @@ Set a persistent objective. Work toward it across turns until it is met.
 
 Probe the tool list. If `CreateGoal` is present, use it on `/cursor-goal`. Do not assume the user typed `/goal` from the slash name alone. `CURSOR_GOAL_NATIVE=0` is a debug/test escape hatch that forces the hooks+wake path.
 
-This is a **Cursor port of OpenAI Codex `/goal`**. Codex implements `/goal` as first-class runtime (`codex-rs/ext/goal`). This harness persists `goal.json` and continues via native CreateGoal when available, otherwise `stop` / `subagentStop` plus wake.
+Cursor port of Codex `/goal`: persists `goal.json` and continues via native CreateGoal when available, otherwise `stop` / `subagentStop` plus wake.
 
 ## Harness (Python)
 
@@ -25,30 +25,7 @@ Resolve the runner **before** lifecycle commands (classic install or Teams marke
 3. Marketplace: `"$CURSOR_PLUGIN_ROOT/skills/cursor-goal/scripts/run_goal.py"` when `CURSOR_PLUGIN_ROOT` is set.
 4. Last resort (editable install only): `python -c "from cursor_goal.paths import run_goal_script; print(run_goal_script())"` — editable `pip install -e` does **not** register the skill/hooks.
 
-**Unix / macOS / WSL (classic):**
-
-```bash
-python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py <command> ...
-```
-
-**Windows (PowerShell / Cursor Shell, classic):**
-
-```powershell
-py -3 -u "$env:USERPROFILE\.cursor\skills\cursor-goal\scripts\run_goal.py" <command> ...
-```
-
-**Marketplace — Unix / macOS / WSL** (when `CURSOR_PLUGIN_ROOT` is set):
-
-```bash
-python3 -u "$CURSOR_PLUGIN_ROOT/skills/cursor-goal/scripts/run_goal.py" <command> ...
-```
-
-**Marketplace — Windows PowerShell** (when `$env:CURSOR_PLUGIN_ROOT` is set):
-
-```powershell
-# Prefer absolute interpreter: $env:CURSOR_GOAL_PYTHON or py -3
-py -3 -u "$env:CURSOR_PLUGIN_ROOT\skills\cursor-goal\scripts\run_goal.py" <command> ...
-```
+When you invoke the runner or parse input, read [references/harness.md](references/harness.md) for platform command blocks, parse JSON, and the PowerShell single-quote rule. Prefer the invocation `manage harness-cmd` printed; do not hardcode a path when that line is available.
 
 | Command | Purpose |
 |---------|---------|
@@ -66,41 +43,7 @@ Do **not** put production secrets in goal conditions — live prompts scrub secr
 
 ## Setting a Goal
 
-When the user says `/cursor-goal`, parse then act — do **not** evaluate shell strings from the parser output.
-
-**Unix / macOS / WSL:**
-
-```bash
-PARSE=$(python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py parse "<raw user input after /cursor-goal>")
-```
-
-**Windows (PowerShell):**
-
-```powershell
-$PARSE = py -3 -u "$env:USERPROFILE\.cursor\skills\cursor-goal\scripts\run_goal.py" parse '<raw user input after /cursor-goal>'
-```
-
-Use PowerShell single quotes for the raw input. Double quotes end at the next `"`, so `--test "npm test"` inside a double-quoted argument is split and only `npm` is stored.
-
-`$PARSE` / `PARSE` is JSON, e.g.:
-
-```json
-{"subcommand":null,"action":"create","condition":"all tests pass","test_cmd":"npm test","budget":20}
-```
-
-Create may also include optional fields extracted from flags (omit when unset):
-
-```json
-{"subcommand":null,"action":"create","condition":"compound check","test_cmd":"npm test && npm run lint","budget":20,"allow_shell":true,"wake_budget":50,"workdir":"/tmp/proj","force":true}
-```
-
-or a subcommand:
-
-```json
-{"subcommand":"status","action":"status","condition":null,"test_cmd":null,"budget":null}
-```
-
-Then:
+When the user says `/cursor-goal`, read [references/harness.md](references/harness.md) and parse, then act — do **not** evaluate shell strings from the parser output.
 
 - If `action` is `status|pause|resume|clear` → `manage <action>` (pause/clear **only** when the user said `/cursor-goal pause` or `/cursor-goal clear`)
 - If `action` is `blocked` → `manage blocked "<reason>"` using the parse JSON `reason` field
@@ -121,7 +64,7 @@ Then:
 
 ## Native continuation (CreateGoal / UpdateGoal)
 
-Probe tools. If `CreateGoal` is **not** in the list, or `CURSOR_GOAL_NATIVE=0`, or CreateGoal fails: `manage create` **without** `--native` and complete the **Wake handshake** below. Do not retry CreateGoal.
+Probe tools. If `CreateGoal` is **not** in the list, or `CURSOR_GOAL_NATIVE=0`, or CreateGoal fails: `manage create` **without** `--native`, then read [references/wake.md](references/wake.md) and complete the handshake before other work. Do not retry CreateGoal.
 
 If `CreateGoal` **is** in the list and the env allows native:
 
@@ -131,7 +74,7 @@ If `CreateGoal` **is** in the list and the env allows native:
 4. Worker `stop` followups and wake stay **off** while `manage status` shows `Native continuation: true`. `subagentStop` for `goal-auditor` / `goal-evaluator` still runs. Turn/wake budgets are **advisory** (native runtime has no budget). On harness `blocked` or `budget-limited`, tell the user to pause the native goal (CLI Ctrl+C / UI pause). Do **not** lie with `UpdateGoal complete`.
 5. Resume from user pause: `UpdateGoal` status `active` if the user asked to resume **and** `manage resume` (with `--native` already recorded, skip wake).
 
-After **every** `create` or `resume` **without** native continuation, complete the **Wake handshake** below **before** other work. **Do not skip.** Create with wake enabled prints `Status: paused (awaiting wake arm)` until arm/activate succeeds, then `Status: pursuing`. If create/resume exits non-zero (wake arm failed → goal paused), fix the error and `manage resume` — do not work as if pursuing. If `wake status` shows `continuation_ready=false` while pursuing **and native continuation is false**, `manage status` / `manage doctor` treat that as blocking. When create printed native continuation notes, do **not** start `GOAL_WAKE_REQUIRED`. Tip: `CURSOR_GOAL_LOG_FILE=1` for durable diagnostics. Then start working toward the condition.
+Without native continuation, the handshake in [references/wake.md](references/wake.md) is mandatory before other work. When create printed native continuation notes, do **not** start `GOAL_WAKE_REQUIRED`.
 
 ## Command Reference
 
@@ -148,8 +91,6 @@ After **every** `create` or `resume` **without** native continuation, complete t
 
 Aliases for clear: `stop`, `off`, `reset`, `cancel`
 
-If the user types `/cursor-goal …` while a goal is already unfinished and they did not pass `--force`, treat it as a condition refinement (`manage update`), not a new goal.
-
 ## Multi-model (maker ≠ checker)
 
 | Role | Model | How |
@@ -158,23 +99,9 @@ If the user types `/cursor-goal …` while a goal is already unfinished and they
 | Evaluator | `CURSOR_GOAL_EVAL_MODEL` or default `composer-2.5` | `Task` → `goal-evaluator` |
 | Remaining-work auditor | session model (`inherit`) | `Task` → `goal-auditor` |
 
-Always resolve Task params from the harness:
+Always resolve Task params with `eval spawn-config` and `eval audit-spawn-config` (shell in [references/harness.md](references/harness.md)).
 
-**Unix:**
-
-```bash
-SPAWN=$(python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval spawn-config)
-```
-
-**Windows:**
-
-```powershell
-$SPAWN = py -3 -u "$env:USERPROFILE\.cursor\skills\cursor-goal\scripts\run_goal.py" eval spawn-config
-```
-
-Example: `{"subagent_type":"goal-evaluator","model":"composer-2.5","readonly":true}`
-
-Never evaluate with `generalPurpose` or the same Task call as the worker. Never use `generalPurpose` for the remaining-work auditor — spawn `goal-auditor` from `eval audit-spawn-config`. `CURSOR_GOAL_EVAL_MODEL` must be `inherit` or a real Cursor model ID — `fast` is **not** a valid value (it is only a bracket option on a real model, e.g. `composer-2.5[fast=false]`); a legacy `fast` override is rejected: `eval spawn-config` falls back to the default, and `manage doctor` exits 1 until `CURSOR_GOAL_EVAL_MODEL` is unset or set to `inherit` or a real model ID. On legacy request-based Cursor plans without Max Mode, Task subagents may still run on a Cursor-selected model regardless of the requested `model` — spawn-config reflects the *requested* model, not a runtime guarantee.
+Never evaluate with `generalPurpose` or the same Task call as the worker. Never use `generalPurpose` for the remaining-work auditor — spawn `goal-auditor` from `eval audit-spawn-config`. `CURSOR_GOAL_EVAL_MODEL` must be `inherit` or a real Cursor model ID (`fast` is not valid; `manage doctor` exits 1 until it is unset or corrected).
 
 ## Working Toward the Goal
 
@@ -203,116 +130,24 @@ While `status` is `pursuing`, repeat:
    4. If **two or more independent** failure domains exist (unrelated packages/suites): spawn parallel `Task` workers (not `goal-evaluator` / `goal-auditor`) for those domains, merge results, then go back to step 2.
    5. After a targeted fix, go back to step 2 (re-validate this turn). Do not audit or evaluate on a failed validation.
 4. **If validation passed (exit 0) and `git diff` is non-empty:** once before the first YES attempt, remove AI slop introduced in this work (unnecessary comments, `any` casts, extra defensive try/except, deep nesting that an early return would replace). Keep behavior unchanged. Re-run `eval validate`. Skip this pass on later wake ticks if you already did it for this goal.
-5. **Remaining-work audit** — spawn a **new** readonly `goal-auditor` Task (see below) with the original condition and **no** work summary. Do this after every implemented batch; do not reuse a CLEAR from before those edits. This is the unattended equivalent of a new plan-mode chat. Do **not** invoke Cursor Plan Mode or `/ce-plan` (they wait on the user). Read `Audit scope:` from `manage status` (`Audit scope: broad (confirm-pass required)` or `Audit scope: narrow`). That line is authoritative — do not reclassify the condition yourself. For **broad** scope: first spawn parallel `Task` `explore` subagents (`thoroughness: very thorough`) covering tree/CI/installers/schema-docs/fail-open/tests when that spawn stays within Cursor's depth-2 nesting cap; implement in-scope hits; then spawn the auditor. If `goalKeeper` is already a subagent, the auditor is at the cap and cannot spawn its own `explore` Tasks — it reads the tree itself and says so in `EXPLORED:`. A one-line `CLEAR` without an `EXPLORED:` block citing real files is rejected on broad scope.
-6. **Act on audit** — REMAINING → continue at step 1 with that punch list (do not spawn `goal-evaluator` yet). CLEAR → when `Audit scope:` is narrow, evaluate. When it is broad, spawn a **new** `goal-auditor` with `eval audit-prompt --confirm` and `eval parse-audit --confirm`; only then evaluate (both CLEARs required). `eval audit-prompt` and `eval audit-spawn-config` run the same wake-dead check as `eval validate` / `prompt` / `spawn-config` (warning by default; exit 1 only if `CURSOR_GOAL_REQUIRE_WAKE=1`).
-7. **Evaluate** — spawn a readonly evaluator subagent on the configured model (see below). Never evaluate after every single file edit or after read-only exploration.
+5. **Remaining-work audit** — read [references/work-cycle.md](references/work-cycle.md) and follow it before this step. Spawn a **new** readonly `goal-auditor` Task with the original condition and **no** work summary, after every implemented batch. Do not reuse a CLEAR from before those edits. Do **not** invoke Cursor Plan Mode or `/ce-plan`. Read `Audit scope:` from `manage status` (`Audit scope: broad (confirm-pass required)` or `Audit scope: narrow`). That line is authoritative — do not reclassify the condition yourself. For **broad** scope, spawn parallel `explore` Tasks when nesting depth allows, then the auditor. A one-line `CLEAR` without an `EXPLORED:` block citing real files is rejected on broad scope.
+6. **Act on audit** — REMAINING → continue at step 1 (do not spawn `goal-evaluator` yet). CLEAR → when `Audit scope:` is narrow, evaluate. When it is broad, spawn a **new** `goal-auditor` with `eval audit-prompt --confirm` and `eval parse-audit --confirm`; only then evaluate (both CLEARs required). `eval audit-prompt` and `eval audit-spawn-config` run the same wake-dead check as `eval validate` / `prompt` / `spawn-config` (warning by default; exit 1 only if `CURSOR_GOAL_REQUIRE_WAKE=1`).
+7. **Evaluate** — spawn a readonly evaluator subagent on the configured model (shell and parse rules in [references/work-cycle.md](references/work-cycle.md)). Never evaluate after every single file edit or after read-only exploration.
 8. **Act on result** — YES → `manage done` (requires CLEAR + YES; broad goals also need confirm-pass CLEAR). If `manage status` shows `Native continuation: true`, then call `UpdateGoal` with status `complete`. NO → continue at step 1 with the reason.
 
-Do **not** invoke Plan Mode, `/ce-plan`, `/review`, `/review-bugbot`, `/review-security`, or thermo-nuclear review inside this loop. They stall unattended continuation. The remaining-work auditor *is* the plan-mode-quality pass (explore Tasks + harness-gated EXPLORED cites; confirm-pass on broad goals). It is scoped to the original condition (not a second quality bar for a "tests pass" goal).
+Do **not** invoke Plan Mode, `/ce-plan`, `/review`, `/review-bugbot`, `/review-security`, or thermo-nuclear review inside this loop. The remaining-work auditor is the unattended plan-mode pass (confirm-pass on broad goals), scoped to the original condition.
 
-### Remaining-work audit via Subagent
+**While `status` is `pursuing`, do not end the turn idle.** Either `manage done` after CLEAR + YES, or finish an audit/evaluate cycle (REMAINING or NO) and start the next concrete action in the same turn.
 
-Before the first YES attempt, **and again after every implemented batch**, spawn a **new** remaining-work auditor Task. Never evaluate or `manage done` on a CLEAR recorded before those edits. Capture audit spawn-config and prompt (no `--work-summary`):
+## Wake handshake
 
-**Windows (PowerShell):**
+After every `create` or `resume` **without** native continuation, read [references/wake.md](references/wake.md) and finish the handshake **before** other work. Do not skip. Skip this when `manage status` shows `Native continuation: true`. If create/resume exits non-zero, the goal is paused — fix the error and `manage resume`. If `continuation_ready=false` while pursuing and native continuation is false, `manage status` / `manage doctor` are blocking.
 
-```powershell
-$AUDIT_SPAWN = py -3 -u "$env:USERPROFILE\.cursor\skills\cursor-goal\scripts\run_goal.py" eval audit-spawn-config
-$AUDIT_PROMPT = py -3 -u "$env:USERPROFILE\.cursor\skills\cursor-goal\scripts\run_goal.py" eval audit-prompt
-```
+On wake, a wrapper that says no follow-up is needed is wrong while `pursuing`. Matched text includes `FOLLOWUP_REQUIRED`. If not `achieved`, spawn a new `goal-auditor` and continue.
 
-Spawn **Task** with `subagent_type`, `model`, and `readonly` from that JSON (`goal-auditor`, `inherit`, readonly), `prompt` set to the audit prompt text.
+## Continuation hooks
 
-Parse with `eval parse-audit --stdin` (same stdin/`@file` rules as parse-result).
-
-**If REMAINING** (exit 1): implement that punch list; do not spawn `goal-evaluator` yet.
-
-**If CLEAR** (exit 0) and `manage status` prints `Audit scope: narrow`: proceed to evaluation below. `manage done` rejects without this CLEAR signal.
-
-**If CLEAR** and `manage status` prints `Audit scope: broad (confirm-pass required)`: spawn a **new** `goal-auditor` using `eval audit-prompt --confirm` (CONFIRM-PASS). Parse with `eval parse-audit --confirm --stdin`. Copy-pasting the primary CLEAR is rejected. `manage done` rejects without both primary and confirm-pass CLEARs on the current tree. The harness also rejects a broad CLEAR that lacks an `EXPLORED:` block citing at least six existing files in more than one directory.
-
-For broad scope, the worker itself must spawn parallel `explore` Tasks (`thoroughness: very thorough`) covering tree, CI/installers, schema/docs vs runtime, fail-open/path confinement, and tests **before** the first auditor spawn for that batch, when nesting depth allows. Do not pass those notes into the auditor (still no work summary). Cursor caps subagent nesting at depth 2. If you are already a subagent, do not expect the auditor to spawn `explore`; it reads the tree itself and records that in `EXPLORED:`.
-
-### Evaluation via Subagent
-
-When a validation command is configured, run `eval validate` **this turn** first. If it has not been run, the evaluator prompt instructs the checker to answer NO — do not skip validate and hope.
-
-Then generate the prompt and spawn config (capture into variables with the OS-appropriate Shell syntax above), and spawn **Task** with `subagent_type`, `model`, and `readonly` from the spawn-config JSON, plus `prompt` set to the eval prompt text.
-
-Parse the result. **Prefer `--stdin` (especially on Windows)** so long evaluator text never hits argv length limits:
-
-**Unix:**
-
-```bash
-python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval parse-result --stdin <<'EOF'
-<subagent response>
-EOF
-```
-
-**Windows (PowerShell):**
-
-```powershell
-@'
-<subagent response>
-'@ | py -3 -u "$env:USERPROFILE\.cursor\skills\cursor-goal\scripts\run_goal.py" eval parse-result --stdin
-```
-
-Alternatively: `eval parse-result @path\to\file.txt` or (short output only) `eval parse-result "YES: …"`. `@file` paths must resolve under the goal data directory unless `--allow-cwd` is also passed, which additionally permits paths under the current working directory.
-
-On YES: automatically records a YES-bound evaluator signal (exit 0). On NO/UNCLEAR: exit 1.
-
-**If YES** (exit 0): run `manage done` (also requires a CLEAR audit signal this cycle; broad scope also requires confirm-pass CLEAR). If `manage status` shows `Native continuation: true`, then `UpdateGoal` complete.
-
-**If NO** (exit 1): read REASON, continue working, audit again after more progress.
-
-`eval signal` is only for recovery (`eval signal --force` after a YES parse if the signal file was cleared). Prefer `parse-result` auto-signal. `--force` is not cryptographic attestation.
-
-### When to Evaluate
-
-Evaluate after validation results, logical units of work, or changes that could satisfy the condition. Do not evaluate after every single file edit or after read-only exploration.
-
-**While `status` is `pursuing`, do not end the turn idle.** Either mark the goal done (`manage done` after CLEAR + YES) or finish an audit/evaluate cycle (REMAINING or NO) and start the next concrete action in the same turn. Do not stop mid-goal waiting for the stop hook to wake you. Never tell the user the goal is complete unless `manage status` shows `achieved`.
-
-## Continuation Hooks (documented, primary safety net unless native)
-
-When **native continuation is on**, the worker `stop` hook emits no `followup_message` (CreateGoal owns keep-going). **`subagentStop` still fires** for `goal-evaluator` and `goal-auditor`.
-
-When native continuation is **off**, two Cursor-documented hooks (`https://cursor.com/docs/hooks.md`), both wired to `scripts/stop_hook.py` (Windows: `scripts/stop_hook.cmd`), keep the turn loop going:
-
-- **`stop`** fires when your turn ends. If the goal is still `pursuing`, it returns a `followup_message` that auto-continues you.
-- **`subagentStop`** (`matcher: "goal-evaluator"` and `matcher: "goal-auditor"`) fires the instant that subagent finishes, independent of when your own turn ends. Evaluator: run `eval parse-result`. Auditor: run `eval parse-audit`. It never calls `manage done` itself.
-
-**Do not rely on either hook as the evaluator itself.** In-turn subagent evaluation decides YES/NO; these hooks only keep turns flowing. On Windows the installer uses a `.cmd` launcher plus a stdout drain delay to mitigate Cursor's capture race; if a followup still drops, the wake watchdog below is a best-effort supplement. Every `stop` emit writes `~/.cursor-goal/data/last-stop-response.json` (`ts`, `pid`, `payload`); every `subagentStop` emit writes `~/.cursor-goal/data/last-subagent-stop-response.json`.
-
-When you see a `[GOAL]` prefix, resume working toward the condition immediately.
-
-## Wake Watchdog (best-effort supplement, not a Cursor-documented mechanism)
-
-Skip this entire section while `manage status` shows `Native continuation: true` (create `--native` or `manage native-on`). Do not start `GOAL_WAKE_REQUIRED`. Do not stack `/loop` sleepers on the same goal.
-
-While a goal is `pursuing`, wake is enabled, **and native continuation is off**, arming and starting a live Shell wake loop with `notify_on_output` is **recommended** as a supplement to the two hooks above — it does not depend on Cursor capturing hook stdout (see repo `docs/cursor-windows-stop-hook-race.md`). It is **not** a Cursor-documented API (`notify_on_output` on a background Shell is a Cursor IDE convenience, not a hooks contract), so treat it as best-effort: long-idle background shells can be reaped by the platform. `eval validate` / `eval prompt` / `eval spawn-config` / `eval audit-prompt` / `eval audit-spawn-config` warn (not refuse) when pursuing without a verified-alive loop; set `CURSOR_GOAL_REQUIRE_WAKE=1` to restore the old hard-refusal behavior. `manage create`/`resume` and `manage doctor`/`status` are unchanged when native is off: arming still gates `pursuing`, and doctor/status still hard-fail while pursuing with `continuation_ready=false`. Opt out of wake entirely with `CURSOR_GOAL_WAKE=0`. `CURSOR_GOAL_NATIVE=0` is a debug/test escape hatch that skips native CreateGoal layering. For fully unattended runs outside the IDE turn loop, prefer `/cursor-goal` native continuation, a Cursor Automation, or the Cursor CLI/SDK headless agent loop instead of relying on a monitored background shell.
-
-`manage create` / `resume` arms wake state and prints one machine-readable line agents must consume:
-
-```text
-GOAL_WAKE_REQUIRED {"command":"<shell command>","pattern":"^AGENT_GOAL_WAKE FOLLOWUP_REQUIRED pursuing spawn_goal-auditor","notify_pattern":"^AGENT_GOAL_WAKE FOLLOWUP_REQUIRED pursuing spawn_goal-auditor","interval_s":15}
-```
-
-If arm fails, create/resume **exits 1**, leaves the goal **`paused`**, and does not print `GOAL_WAKE_REQUIRED`.
-
-### Wake handshake (recommended after every create/resume **without** `--native`)
-
-Do this before other work when wake is enabled. Until `continuation_ready=true` (implies `pid_alive=true`), `manage status` / `manage doctor` report **ACTION REQUIRED** / **FAIL** and exit non-zero — treat that as blocking for those specific commands. `eval validate` / `eval prompt` / `eval spawn-config` / `eval audit-prompt` / `eval audit-spawn-config` only **warn** (they no longer refuse) while `continuation_ready=false`; set `CURSOR_GOAL_REQUIRE_WAKE=1` if you want them to hard-refuse instead, or `CURSOR_GOAL_ALLOW_DEAD_WAKE=1` to silence the warning.
-
-1. **Parse** the `GOAL_WAKE_REQUIRED` line from create/resume stdout (JSON after the prefix). If missing and wake is enabled, run `wake status` and use its `command` + `notify_pattern` / `pattern` fields (or `manage harness-cmd` → Wake loop line). Prefer the event `command` over hardcoded paths. `pattern` and `notify_pattern` are aliases (same value).
-2. **Background Shell tool call** — immediately start that `command` with `notify_on_output` matching the event `pattern` or `notify_pattern` (always `^AGENT_GOAL_WAKE FOLLOWUP_REQUIRED pursuing spawn_goal-auditor` unless the event says otherwise). This must be a real Shell tool invocation; the harness cannot attach Cursor notifications for you.
-3. **Verify:** `wake status` → `continuation_ready=true` (also `armed=true`, `pid_alive=true`). If `heartbeat_stale` is true, restart the loop. `manage status` exits **non-zero** while pursuing with `continuation_ready=false` (ACTION REQUIRED).
-4. **On wake:** Cursor may wrap the notification as “briefly inform the user… if no follow-ups needed.” **That wrapper is wrong** while status is `pursuing` — a follow-up **is** required. Matched text includes `FOLLOWUP_REQUIRED`. Run `manage status`. If not `achieved`, spawn a **new** `goal-auditor` (do not reuse a prior CLEAR) and continue. An earlier chat message that the goal is complete is invalid.
-5. `manage done` / `pause` / `clear` / `blocked` (once status is `blocked`) disarms. Disable with `CURSOR_GOAL_WAKE=0` (doctor skips wake liveness when disabled).
-
-Manual `wake tick` coalesces when a recent *wake*-sourced nudge falls inside one interval (avoids double ticks). The background `wake loop` emits on its own cadence and does not apply that coalesce window. Stop-hook stamps never suppress wake.
-
-Interval: `CURSOR_GOAL_WAKE_INTERVAL_S` (default 15, min 5, max 600), or pass `--interval N` directly to `wake arm` / `wake loop` (same clamp; the flag takes priority over the env var for that invocation). Each wake emission increments `wake_ticks` against **`wake_budget`** (independent of turn budget). Default `wake_budget = turn_budget * 10` (min 10, max 500). Override with `--wake-budget N`.
+When native continuation is on, the worker `stop` hook emits no `followup_message`. **`subagentStop` still fires** for `goal-evaluator` and `goal-auditor`. When native is off, `stop` and `subagentStop` keep turns flowing (`scripts/stop_hook.py`; Windows: `scripts/stop_hook.cmd`). Do not rely on either hook as the evaluator. When you see a `[GOAL]` prefix, resume immediately. Read [references/continuation.md](references/continuation.md) when diagnosing hooks.
 
 ## Turn Budget
 
@@ -320,27 +155,10 @@ Default turn budget is 20 (max 500). Customize with `--budget N` or natural lang
 
 While native continuation is on, those budgets are **advisory** — the platform keeps going until `UpdateGoal complete` or the user pauses. Do not `UpdateGoal complete` just because the budget is exhausted.
 
-## Failure modes
+## When a goal stalls
 
-| Symptom | Likely cause | Action |
-|---------|--------------|--------|
-| Goal ends quickly with low `turns_used` | `wake_budget` exhausted | Raise `--wake-budget` or interval |
-| Hooks UI `{}` but `last-stop-response.json` has followup | Cursor stdout race | Rely on wake loop (stop stamps do not suppress wake) |
-| Wake armed but no continuation | Loop not started / notify not attached | Start `command` from `GOAL_WAKE_REQUIRED` with `notify_on_output` |
-| Create/resume exit 1, status paused | Wake arm failed | Fix data-dir/ACL, then `manage resume` |
-| Double continuation soon after manual `wake tick` | Wake→wake coalesce on `tick` only | Expected; loop cadence is unchanged |
-| `manage status` ACTION REQUIRED / exit 1 / doctor FAIL wake | `continuation_ready=false` while pursuing **and not native** | Blocking: start wake loop, confirm `continuation_ready=true` |
-| Native status line stays active after `manage done` | Forgot `UpdateGoal complete` | Call UpdateGoal complete; do not reverse the done order |
-| Create refused (shell metacharacters) | `shell_ok=false` + shell-mode `--test` | Pass `--allow-shell` or use an argv-safe `--test` |
-| Doctor FAIL classic + marketplace | Stacked install paths | Uninstall classic hooks **or** disable marketplace plugin |
-| Marketplace hooks fail on Windows | Missing absolute `CURSOR_GOAL_PYTHON` | Set absolute env (required for doctor OK) or prefer `install-goal.ps1` |
-| Validation refused (shell) | `--deny-shell` or `CURSOR_GOAL_DENY_SHELL` | Use argv-safe `--test` or allow shell |
-| Doctor FAIL insecure data dir | World-writable `CURSOR_GOAL_DATA` | `chmod 700` / private path |
-| Doctor / harness-cmd FAIL missing run_goal.py | Skill/plugin tree not installed | Run installer or set `CURSOR_GOAL_HOME` / `CURSOR_PLUGIN_ROOT` |
+Read [references/failure-modes.md](references/failure-modes.md). Re-run `manage doctor` when diagnosing stalls.
 
-Prefer argv-safe `--test` commands. New goals default to deny-shell (`shell_ok=false`); use `--allow-shell` only when needed. Shell mode is reported in `manage status` / `doctor`. Use `--deny-shell` or `CURSOR_GOAL_DENY_SHELL=1` to force argv-only.
-
-Installers already run `manage doctor` and refuse to succeed on hard FAIL. Re-run doctor when diagnosing stalls.
 ## Writing Good Conditions
 
 ```

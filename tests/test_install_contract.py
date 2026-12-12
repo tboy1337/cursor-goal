@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -972,6 +973,60 @@ def test_classic_installers_hold_window_before_exit() -> None:
     )[0]
     assert "Wait-GoalInstallExit" not in invoke
     assert "Start-Sleep" not in invoke
+
+
+_SKILL_REFERENCE_LINK = re.compile(r"\[[^\]]*\]\((references/[^)\s]+)\)")
+_REFERENCE_FILE_LINK = re.compile(r"\[[^\]]*\]\(([^)]+\.md[^)]*)\)")
+_MAX_SKILL_BODY_TOKENS = 4500
+_REQUIRED_SKILL_REFERENCES = (
+    "harness.md",
+    "work-cycle.md",
+    "wake.md",
+    "continuation.md",
+    "failure-modes.md",
+)
+
+
+def _skill_markdown_body(text: str) -> str:
+    """Return the SKILL.md body Cursor Customize estimates (frontmatter excluded)."""
+    parts = text.split("---", 2)
+    assert len(parts) >= 3
+    return parts[2].lstrip("\n")
+
+
+def test_skill_body_stays_under_customize_token_budget() -> None:
+    """Keep the loaded skill body under Cursor's chars/4 limit via linked references."""
+    root = Path(__file__).resolve().parents[1]
+    skill_dir = root / ".cursor" / "skills" / "cursor-goal"
+    skill_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    tokens = len(_skill_markdown_body(skill_text)) / 4
+    assert tokens <= _MAX_SKILL_BODY_TOKENS, tokens
+
+    links = _SKILL_REFERENCE_LINK.findall(skill_text)
+    assert links, "SKILL.md must link to references/"
+    linked_names: set[str] = set()
+    for link in links:
+        assert link.count("/") == 1, link
+        path = skill_dir / link
+        assert path.is_file(), link
+        linked_names.add(path.name)
+        nested = _REFERENCE_FILE_LINK.findall(path.read_text(encoding="utf-8"))
+        assert nested == [], (link, nested)
+    assert set(_REQUIRED_SKILL_REFERENCES) <= linked_names
+
+    plugin_skill = root / "plugins" / "cursor-goal" / "skills" / "cursor-goal"
+    assert (plugin_skill / "SKILL.md").read_text(encoding="utf-8") == skill_text
+    for name in _REQUIRED_SKILL_REFERENCES:
+        source = (skill_dir / "references" / name).read_text(encoding="utf-8")
+        copied = (plugin_skill / "references" / name).read_text(encoding="utf-8")
+        assert copied == source, name
+
+    sh_text = (root / "scripts" / "install-goal.sh").read_text(encoding="utf-8")
+    ps1_text = (root / "scripts" / "install-goal.ps1").read_text(encoding="utf-8")
+    assert "references/ not found under $SOURCE_SKILL" in sh_text
+    assert 'cp -R "${SOURCE_SKILL}/references" "${INSTALL_DIR}/references"' in sh_text
+    assert "references/ not found under $sourceSkill" in ps1_text
+    assert 'Copy-Item -LiteralPath (Join-Path $sourceSkill "references")' in ps1_text
 
 
 def test_zero_friction_install_docs_and_skill() -> None:
