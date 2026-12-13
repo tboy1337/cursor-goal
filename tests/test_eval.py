@@ -614,7 +614,7 @@ def test_eval_prompt_rejects_validation_as_sufficient(goal_home: Path) -> None:
 
 
 def test_eval_prompt_shows_clear_audit(goal_home: Path) -> None:
-    run_cli("manage", "create", "all tests pass")
+    run_cli("manage", "create", "all tests pass", "--test", "pytest")
     assert run_cli("eval", "parse-audit", "CLEAR: nothing remains")[0] == 0
     code, out, _err = run_cli("eval", "prompt")
     assert code == 0
@@ -624,7 +624,7 @@ def test_eval_prompt_shows_clear_audit(goal_home: Path) -> None:
 
 
 def test_eval_prompt_stale_audit_when_fingerprint_drifts(goal_home: Path) -> None:
-    run_cli("manage", "create", "all tests pass")
+    run_cli("manage", "create", "all tests pass", "--test", "pytest")
     assert run_cli("eval", "parse-audit", "CLEAR: nothing remains")[0] == 0
     flag = goal_home / "goal-audit-clear"
     raw = json.loads(flag.read_text(encoding="utf-8"))
@@ -638,7 +638,7 @@ def test_eval_prompt_stale_audit_when_fingerprint_drifts(goal_home: Path) -> Non
 
 
 def test_eval_prompt_missing_fingerprint_is_stale(goal_home: Path) -> None:
-    run_cli("manage", "create", "all tests pass")
+    run_cli("manage", "create", "all tests pass", "--test", "pytest")
     assert run_cli("eval", "parse-audit", "CLEAR: nothing remains")[0] == 0
     flag = goal_home / "goal-audit-clear"
     raw = json.loads(flag.read_text(encoding="utf-8"))
@@ -667,7 +667,7 @@ def test_eval_audit_prompt_has_no_work_summary(goal_home: Path) -> None:
 
 
 def test_eval_audit_prompt_narrow_does_not_require_explore(goal_home: Path) -> None:
-    run_cli("manage", "create", "all tests pass")
+    run_cli("manage", "create", "all tests pass", "--test", "pytest")
     code, out, _err = run_cli("eval", "audit-prompt")
     assert code == 0
     assert "tests pass" in out.lower()
@@ -702,7 +702,7 @@ def test_parse_audit_unclear_without_verdict() -> None:
 
 
 def test_eval_parse_audit_clear_auto_signals(goal_home: Path) -> None:
-    run_cli("manage", "create", "test condition")
+    run_cli("manage", "create", "test condition", "--test", "pytest")
     code, out, _err = run_cli("eval", "parse-audit", "CLEAR: nothing in-scope remains")
     assert code == 0
     assert "VERDICT=CLEAR" in out
@@ -716,7 +716,7 @@ def test_eval_parse_audit_clear_auto_signals(goal_home: Path) -> None:
 
 
 def test_eval_parse_audit_remaining_clears_yes(goal_home: Path) -> None:
-    run_cli("manage", "create", "test condition")
+    run_cli("manage", "create", "test condition", "--test", "pytest")
     run_cli("eval", "parse-result", "YES: looks done")
     run_cli("eval", "parse-audit", "CLEAR: first pass")
     assert (goal_home / "goal-eval-done").is_file()
@@ -731,7 +731,7 @@ def test_eval_parse_audit_remaining_clears_yes(goal_home: Path) -> None:
 
 
 def test_eval_parse_result_no_clears_audit(goal_home: Path) -> None:
-    run_cli("manage", "create", "test condition")
+    run_cli("manage", "create", "test condition", "--test", "pytest")
     run_cli("eval", "parse-audit", "CLEAR: ok")
     assert (goal_home / "goal-audit-clear").is_file()
     code, out, _err = run_cli("eval", "parse-result", "NO: tests still fail")
@@ -741,7 +741,7 @@ def test_eval_parse_result_no_clears_audit(goal_home: Path) -> None:
 
 
 def test_eval_parse_audit_clear_rejects_paused(goal_home: Path) -> None:
-    assert run_cli("manage", "create", "paused-clear")[0] == 0
+    assert run_cli("manage", "create", "paused-clear", "--test", "pytest")[0] == 0
     assert run_cli("manage", "pause")[0] == 0
     code, _out, err = run_cli("eval", "parse-audit", "CLEAR: done")
     assert code == 1
@@ -808,6 +808,26 @@ def test_eval_help_lists_confirm_flags(goal_home: Path) -> None:
     code, out, _err = run_cli("eval", "help")
     assert code == 0
     assert "--confirm" in out
+
+
+def test_eval_parse_audit_changelog_example_one_line_clear_rejected(
+    goal_home: Path,
+) -> None:
+    assert (
+        run_cli(
+            "manage",
+            "create",
+            "fix all flaky tests and make CI green",
+            "--test",
+            "pytest",
+        )[0]
+        == 0
+    )
+    code, out, _err = run_cli("eval", "parse-audit", "CLEAR: nothing remains")
+    assert code == 1
+    assert "VERDICT=UNCLEAR" in out
+    assert "EXPLORED" in out
+    assert not (goal_home / "goal-audit-clear").exists()
 
 
 def test_eval_parse_audit_broad_clear_without_explored_is_unclear(

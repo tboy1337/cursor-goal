@@ -15,10 +15,11 @@ from pathlib import Path
 
 import pytest
 
+import cursor_goal.nongit_fingerprint as nongit_fp
 from cursor_goal.fs_lock import GoalLockTimeoutError, lock_acquire
 from cursor_goal.logging_config import get_logger
 from cursor_goal.state import (
-    NOGIT_TREE_FINGERPRINT,
+    INCOMPLETE_TREE_FINGERPRINT,
     GoalState,
     audit_confirm_signal_tree_stale,
     audit_signal_tree_stale,
@@ -415,16 +416,131 @@ def test_has_audit_confirm_signal_no_goal(goal_home: Path) -> None:
     assert audit_confirm_signal_tree_stale() is False
 
 
-def test_compute_tree_fingerprint_nogit(tmp_path: Path) -> None:
-    digest = compute_tree_fingerprint(cwd=str(tmp_path))
-    assert digest == NOGIT_TREE_FINGERPRINT
+def test_compute_tree_fingerprint_nongit_changes_with_bytes(tmp_path: Path) -> None:
+    target = tmp_path / "a.txt"
+    target.write_text("x\n", encoding="utf-8")
+    first = compute_tree_fingerprint(cwd=str(tmp_path))
+    assert first != INCOMPLETE_TREE_FINGERPRINT
+    target.write_text("y\n", encoding="utf-8")
+    second = compute_tree_fingerprint(cwd=str(tmp_path))
+    assert second != first
+    assert second != INCOMPLETE_TREE_FINGERPRINT
 
 
 def test_compute_tree_fingerprint_git_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("cursor_goal.state.shutil.which", lambda _name: None)
-    assert compute_tree_fingerprint(cwd=str(tmp_path)) == NOGIT_TREE_FINGERPRINT
+    first = compute_tree_fingerprint(cwd=str(tmp_path))
+    second = compute_tree_fingerprint(cwd=str(tmp_path))
+    assert first == second
+    assert first != INCOMPLETE_TREE_FINGERPRINT
+
+
+def test_nongit_fingerprint_incomplete_over_file_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("cursor_goal.nongit_fingerprint.NONGIT_MAX_FILES", 1)
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("b\n", encoding="utf-8")
+    assert compute_tree_fingerprint(cwd=str(tmp_path)) == INCOMPLETE_TREE_FINGERPRINT
+
+
+def test_nongit_fingerprint_incomplete_when_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+
+    def boom(_path: Path) -> bytes:
+        raise OSError("denied")
+
+    monkeypatch.setattr("cursor_goal.nongit_fingerprint._read_nongit_bytes", boom)
+    assert compute_tree_fingerprint(cwd=str(tmp_path)) == INCOMPLETE_TREE_FINGERPRINT
+
+
+def test_nongit_fingerprint_skips_vendor_and_symlink_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    left.mkdir()
+    right.mkdir()
+    (left / "a.txt").write_text("a\n", encoding="utf-8")
+    (right / "a.txt").write_text("a\n", encoding="utf-8")
+    (left / "sub").mkdir()
+    (right / "sub").mkdir()
+    (left / "sub" / "b.txt").write_text("b\n", encoding="utf-8")
+    (right / "sub" / "b.txt").write_text("b\n", encoding="utf-8")
+    vendor = left / "node_modules"
+    vendor.mkdir()
+    (vendor / "secret.txt").write_text("nope\n", encoding="utf-8")
+    linked = left / "linked"
+    linked.mkdir()
+    (linked / "secret.txt").write_text("nope\n", encoding="utf-8")
+    (left / "link.txt").write_text("skip\n", encoding="utf-8")
+    real_is_symlink = Path.is_symlink
+
+    def fake_is_symlink(self: Path) -> bool:
+        if self.name in {"linked", "link.txt"}:
+            return True
+        return real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+    assert nongit_fp.nongit_tree_fingerprint(left) == nongit_fp.nongit_tree_fingerprint(
+        right
+    )
+
+
+def test_nongit_fingerprint_incomplete_on_caps_and_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "a.txt"
+    target.write_bytes(b"ab")
+    monkeypatch.setattr(nongit_fp, "NONGIT_MAX_BYTES", 1)
+    assert nongit_fp.nongit_tree_fingerprint(tmp_path) == INCOMPLETE_TREE_FINGERPRINT
+
+    monkeypatch.setattr(nongit_fp, "NONGIT_MAX_BYTES", 4)
+
+    def oversized(_path: Path) -> bytes:
+        return b"0123456789"
+
+    monkeypatch.setattr(nongit_fp, "_read_nongit_bytes", oversized)
+    assert nongit_fp.nongit_tree_fingerprint(tmp_path) == INCOMPLETE_TREE_FINGERPRINT
+
+    real_stat = Path.stat
+
+    def deny_stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self.name == "a.txt":
+            raise OSError("stat denied")
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", deny_stat)
+    assert nongit_fp.nongit_tree_fingerprint(tmp_path) == INCOMPLETE_TREE_FINGERPRINT
+
+
+def test_nongit_fingerprint_incomplete_when_root_is_file(tmp_path: Path) -> None:
+    target = tmp_path / "a.txt"
+    target.write_text("a\n", encoding="utf-8")
+    assert nongit_fp.nongit_tree_fingerprint(target) == INCOMPLETE_TREE_FINGERPRINT
+    with pytest.raises(OSError, match="walk"):
+        nongit_fp._raise_walk_error(OSError("walk"))
+
+
+def test_incomplete_fingerprint_does_not_match_itself(
+    goal_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cursor_goal.state_audit import _audit_fingerprint_matches_unlocked
+
+    del goal_home
+    save_goal(GoalState(condition="c", created_at="t", status="pursuing", active=True))
+    monkeypatch.setattr(
+        "cursor_goal.state_audit.compute_tree_fingerprint",
+        lambda **_kwargs: INCOMPLETE_TREE_FINGERPRINT,
+    )
+    record_parse_audit("CLEAR", "nothing remains")
+    state = load_goal()
+    assert state is not None
+    assert _audit_fingerprint_matches_unlocked(state) is False
 
 
 def test_compute_tree_fingerprint_git_repo(tmp_path: Path) -> None:
@@ -437,7 +553,7 @@ def test_compute_tree_fingerprint_git_repo(tmp_path: Path) -> None:
     )
     (tmp_path / "a.txt").write_text("x\n", encoding="utf-8")
     first = compute_tree_fingerprint(cwd=str(tmp_path))
-    assert first != NOGIT_TREE_FINGERPRINT
+    assert first != INCOMPLETE_TREE_FINGERPRINT
     (tmp_path / "b.txt").write_text("y\n", encoding="utf-8")
     second = compute_tree_fingerprint(cwd=str(tmp_path))
     assert second != first

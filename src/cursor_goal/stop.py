@@ -32,7 +32,7 @@ from cursor_goal.validation import (
     BUDGET_WRAPUP_RULE,
     NO_AGENT_PAUSE_RULE,
     condition_prompt_block,
-    is_broad_condition,
+    is_broad_scope,
     redact_command,
 )
 from cursor_goal.wake import disarm as wake_disarm
@@ -402,7 +402,7 @@ def _continue_followup(state: GoalState, remaining: int) -> dict[str, Any]:
     remaining = max(0, remaining)
     block = _condition_followup_block(state)
     broad_note = ""
-    if is_broad_condition(state.condition):
+    if is_broad_scope(state.condition, state.validation_command):
         broad_note = (
             " Broad condition: after a primary CLEAR, spawn a new "
             "goal-auditor with `eval audit-prompt --confirm` and "
@@ -496,7 +496,7 @@ def handle_subagent_stop(payload: dict[str, Any] | None) -> dict[str, Any]:
     block = _condition_followup_block(state)
     if subagent_type == AUDIT_SUBAGENT_TYPE:
         broad_note = ""
-        if is_broad_condition(state.condition):
+        if is_broad_scope(state.condition, state.validation_command):
             broad_note = (
                 " Broad scope also needs `eval audit-prompt --confirm` and "
                 "`eval parse-audit --confirm` before `manage done`."

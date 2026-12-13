@@ -15,6 +15,7 @@ from typing import Any
 
 from cursor_goal import __version__
 from cursor_goal.bounded_io import read_text_capped
+from cursor_goal.goal_schema import advisory_budget_action
 from cursor_goal.logging_config import get_logger
 from cursor_goal.models import (
     EVAL_MODEL_ENV,
@@ -682,6 +683,9 @@ def _doctor_check_pursuing(
     if state is not None and state.active and state.status == "pursuing":
         _doctor_print_pursuing_header(state, warnings)
         _doctor_report_pursuing_continuation(hard_fails, warnings, state, wake_info)
+        message = advisory_budget_action(state)
+        if message is not None:
+            warnings.append(message)
         return
     if state is None:
         print("  Goal: none")

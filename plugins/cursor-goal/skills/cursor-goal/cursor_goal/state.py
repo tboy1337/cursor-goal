@@ -38,6 +38,10 @@ from cursor_goal.goal_schema import (  # noqa: F401  pylint: disable=unused-impo
     now_iso,
 )
 from cursor_goal.logging_config import get_logger
+from cursor_goal.nongit_fingerprint import (
+    INCOMPLETE_TREE_FINGERPRINT,
+    nongit_tree_fingerprint,
+)
 from cursor_goal.path_trust import (
     _chmod_dir_private,
     acl_harden_failure_message,
@@ -57,7 +61,7 @@ from cursor_goal.state_mutations import (
     record_parse_result,
     update_goal_fields,
 )
-from cursor_goal.validation import is_broad_condition
+from cursor_goal.validation import is_broad_scope
 from cursor_goal.win_acl import ACL_HARDEN_FAILURES as _ACL_HARDEN_FAILURES
 from cursor_goal.win_acl import HARDENED_PATHS as _HARDENED_PATHS
 from cursor_goal.win_acl import harden_windows_acl as _harden_windows_acl
@@ -111,6 +115,8 @@ __all__ = (
     "clamp_wake_budget",
     "default_wake_budget",
     "budgets_exhausted",
+    "INCOMPLETE_TREE_FINGERPRINT",
+    "NOGIT_TREE_FINGERPRINT",
 )
 
 EVAL_FLAG_NAME = "goal-eval-done"
@@ -242,22 +248,21 @@ def _git_capture(git_bin: str, args: list[str], *, cwd: str | None) -> str | Non
     return proc.stdout
 
 
-def compute_tree_fingerprint(*, cwd: str | None = None) -> str:
-    """Return a SHA-256 of HEAD, status, diff, and untracked file bytes.
+def _fingerprint_root(cwd: str | None) -> Path:
+    return Path(cwd) if cwd else Path.cwd()
 
-    Status alone misses re-edits of already-modified files and clean-tree
-    HEAD changes. When git is missing, the timeout fires, or *cwd* is not a
-    git work tree, return ``NOGIT_TREE_FINGERPRINT``.
-    """
+
+def _git_tree_fingerprint(cwd: str | None) -> str | None:
+    """Return the git tree digest, or None when git cannot describe *cwd*."""
     git_bin = shutil.which("git")
     if not git_bin:
-        logger.info("tree fingerprint fallback nogit: git not on PATH")
-        return NOGIT_TREE_FINGERPRINT
+        logger.info("tree fingerprint git missing")
+        return None
     head = _git_capture(git_bin, ["rev-parse", "HEAD"], cwd=cwd)
     status = _git_capture(git_bin, ["status", "--porcelain=v1", "-uall"], cwd=cwd)
     if status is None:
-        logger.info("tree fingerprint fallback nogit: git status failed")
-        return NOGIT_TREE_FINGERPRINT
+        logger.info("tree fingerprint git status failed")
+        return None
     diff = ""
     if head is not None:
         captured = _git_capture(git_bin, ["diff", "HEAD", "--binary"], cwd=cwd)
@@ -269,7 +274,7 @@ def compute_tree_fingerprint(*, cwd: str | None = None) -> str:
     hasher.update(status.encode("utf-8"))
     hasher.update(b"\0diff\0")
     hasher.update(diff.encode("utf-8"))
-    root = Path(cwd) if cwd else Path.cwd()
+    root = _fingerprint_root(cwd)
     for line in status.splitlines():
         if not line.startswith("?? "):
             continue
@@ -287,6 +292,21 @@ def compute_tree_fingerprint(*, cwd: str | None = None) -> str:
     digest = hasher.hexdigest()
     logger.debug("tree fingerprint cwd=%s digest=%s", cwd or ".", digest[:12])
     return digest
+
+
+def compute_tree_fingerprint(*, cwd: str | None = None) -> str:
+    """Return a SHA-256 of the work tree.
+
+    Git work trees hash HEAD, status, diff, and untracked bytes. When git is
+    missing, times out, or ``git status`` fails, hash file bytes under *cwd*.
+    An unreadable or oversized walk returns ``INCOMPLETE_TREE_FINGERPRINT``.
+    """
+    git_digest = _git_tree_fingerprint(cwd)
+    if git_digest is not None:
+        return git_digest
+    root = _fingerprint_root(cwd)
+    logger.info("tree fingerprint nongit walk root=%s", root)
+    return nongit_tree_fingerprint(root)
 
 
 def lock_path() -> Path:
@@ -722,9 +742,26 @@ def _clear_eval_signal_unlocked() -> None:
         logger.info("Cleared evaluator signal")
 
 
+def _validation_exit_ok(state: GoalState) -> bool:
+    """True when no command is set, or the last run exited 0.
+
+    ``None`` means the command has never been run and is not exit 0.
+    """
+    if not state.validation_command.strip():
+        return True
+    ok = state.last_validation_exit_code == 0
+    logger.info(
+        "validation exit ok=%s exit=%s",
+        ok,
+        state.last_validation_exit_code,
+    )
+    return ok
+
+
 def _done_protocol_rejection(
     *,
     require_signal: bool,
+    validation_ok: bool,
     signaled: bool,
     audit_ok: bool,
     fingerprint_ok: bool,
@@ -735,6 +772,8 @@ def _done_protocol_rejection(
     """Return a ``manage done`` rejection status, or None if gates pass."""
     if not require_signal:
         return None
+    if not validation_ok:
+        return "rejected_validation"
     if not signaled:
         return "rejected"
     if not audit_ok:
@@ -768,8 +807,9 @@ def mark_goal_achieved(*, require_signal: bool = True) -> tuple[GoalState | None
     """Mark goal achieved under lock.
 
     Returns ``(state, status)`` where status is ``ok``, ``missing``,
-    ``rejected``, ``rejected_audit``, ``rejected_audit_stale``,
-    ``rejected_audit_confirm``, ``not_pursuing``, or ``forced``.
+    ``rejected``, ``rejected_validation``, ``rejected_audit``,
+    ``rejected_audit_stale``, ``rejected_audit_confirm``, ``not_pursuing``,
+    or ``forced``.
     """
     with goal_lock():
         state = load_goal()
@@ -783,16 +823,18 @@ def mark_goal_achieved(*, require_signal: bool = True) -> tuple[GoalState | None
                 "mark_goal_achieved --force while status=%s (not pursuing)",
                 state.status,
             )
+        validation_ok = _validation_exit_ok(state)
         signaled = _has_eval_signal_unlocked(state)
         audit_ok = _has_audit_signal_unlocked(state)
         fingerprint_ok = _audit_fingerprint_matches_unlocked(state)
         confirm_ok = _has_audit_confirm_signal_unlocked(state)
         confirm_fp_ok = _audit_confirm_fingerprint_matches_unlocked(state)
-        broad = is_broad_condition(state.condition)
+        broad = is_broad_scope(state.condition, state.validation_command)
         logger.info(
-            "mark_goal_achieved require=%s yes=%s audit=%s fp=%s "
-            "broad=%s confirm=%s confirm_fp=%s",
+            "mark_goal_achieved require=%s validation_ok=%s yes=%s audit=%s "
+            "fp=%s broad=%s confirm=%s confirm_fp=%s",
             require_signal,
+            validation_ok,
             signaled,
             audit_ok,
             fingerprint_ok,
@@ -802,6 +844,7 @@ def mark_goal_achieved(*, require_signal: bool = True) -> tuple[GoalState | None
         )
         rejected = _done_protocol_rejection(
             require_signal=require_signal,
+            validation_ok=validation_ok,
             signaled=signaled,
             audit_ok=audit_ok,
             fingerprint_ok=fingerprint_ok,

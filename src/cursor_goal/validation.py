@@ -229,16 +229,16 @@ def weak_condition_warning(condition: str) -> str | None:
     )
 
 
-# Open-ended remaining-work conditions need plan-mode-shaped exploration
-# plus a confirm-pass CLEAR. Narrow goals (a test/lint/build command)
-# stay on the single-CLEAR path. This is a keyword heuristic, not a second
-# quality bar beyond what the condition already asks for.
+# Phrase hits are broad even when --test is set. Goals with no validation
+# command are also broad; see is_broad_scope. This is a keyword heuristic,
+# not a second quality bar beyond what the condition already asks for.
 _BROAD_CONDITION = re.compile(
     r"(?is)(?:"
     r"production\s*[- ]?\s*audit"
     r"|ready\s+for\s+the\s+real\s*[- ]?\s*world"
     r"|real[- ]world"
-    r"|fix\s+all\s+(?:errors|issues)"
+    r"|fix\s+all\b"
+    r"|\bci\s+green\b"
     r"|\bcomprehensive\b"
     r"|ship[- ]ready"
     r"|production[- ]ready"
@@ -247,10 +247,11 @@ _BROAD_CONDITION = re.compile(
 
 
 def is_broad_condition(condition: str) -> bool:
-    """True when *condition* is open-ended remaining-work, not a test command.
+    """True when *condition* matches the open-ended phrase list.
 
-    Narrow conditions such as ``all tests pass`` return False so they keep
-    today's single remaining-work CLEAR plus evaluator YES protocol.
+    ``all tests pass`` and ``fix the login bug`` return False here. Scope
+    also depends on whether a validation command is set; use
+    :func:`is_broad_scope` for that.
     """
     text = (condition or "").strip()
     if not text:
@@ -263,6 +264,20 @@ def is_broad_condition(condition: str) -> bool:
         len(text),
     )
     return matched
+
+
+def is_broad_scope(condition: str, validation_command: str) -> bool:
+    """True when the goal needs EXPLORED cites and a confirm-pass CLEAR.
+
+    Phrase matches stay broad when a validation command is set. Every other
+    condition is broad until ``--test`` supplies a command.
+    """
+    if is_broad_condition(condition):
+        logger.info("is_broad_scope phrase match chars=%s", len(condition or ""))
+        return True
+    has_command = bool((validation_command or "").strip())
+    logger.info("is_broad_scope has_command=%s", has_command)
+    return not has_command
 
 
 _ENV_ALLOWLIST_EXACT = frozenset(

@@ -58,18 +58,22 @@ No multi-tenant / shared-host isolation. Anyone who can write `~/.cursor-goal/da
 
 `eval signal` / content-hash binding is a protocol guard. `manage done --force` and `eval signal --force` bypass it (logged recovery escapes).
 
-When a `validation_command` is set but has never been run, `eval prompt` tells the checker it **MUST answer NO** (missing evidence). That is a prompt instruction, not a harness refusal — the worker is still expected to run `eval validate` this turn before spawning the evaluator.
+When a `validation_command` is set, `manage done` refuses unless `last_validation_exit_code` is 0. A command that has never been run is refused the same way. `--force` still bypasses that check and is logged. YES and CLEAR stay on disk after that refusal. `eval prompt` still tells the checker that a missing run must be NO.
 
 ## Remaining-work audit is in the loop; Plan Mode UI is not
 
 `/cursor-goal` spawns a readonly `goal-auditor` subagent (empty context, original condition, no work summary) as the unattended equivalent of a fresh plan-mode chat. A new context window alone is not enough: Plan Mode finds remaining work because it runs parallel `explore` agents and writes a punch list. The auditor is instructed to do the same (spawn `explore` Tasks at `thoroughness: very thorough`, then targeted reads). Cursor caps subagent nesting at depth 2. If `goalKeeper` is already a subagent, it cannot spawn the auditor's `explore` Tasks; the auditor then has to read the tree itself and say so in `EXPLORED:`.
 
-Conditions are classified by a fixed phrase list in the harness, not by judging whether the condition "is a test." Phrases that look like an open-ended project are **broad**. Everything else is **narrow**, including a condition that merely mentions tests. `manage status` prints `Audit scope:`; that line is the authority. Narrow goals keep a single CLEAR plus evaluator YES. Broad goals additionally:
+Conditions are **broad** when a fixed phrase list matches, or when no `--test` command was set. Phrase hits stay broad even with `--test`. `manage status` prints `Audit scope:`; that line is the authority. `fix all flaky tests and make CI green` is broad. `all tests pass` and `fix the login bug` are narrow only when `--test` is set. Narrow goals keep a single CLEAR plus evaluator YES. Broad goals additionally:
 
 - Reject `CLEAR` unless the auditor response includes an `EXPLORED:` block citing at least six **existing** files spanning more than one directory (a one-line `CLEAR: nothing remains` cannot finish the goal).
 - Require a second independent **confirm-pass** CLEAR (`eval audit-prompt --confirm` / `eval parse-audit --confirm`, or a later distinct CLEAR on the same tree so `subagentStop` still works). Copy-pasting the primary CLEAR is rejected. `manage done` returns `rejected_audit_confirm` until both flags match the current tree.
 
 `eval validate` clears YES, primary CLEAR, and confirm-pass so a later pass cannot reuse a stale audit. The auditor is scoped to the original condition: it must not invent extra polish for a “tests pass” goal.
+
+Outside a git work tree, CLEAR is bound to a hash of file paths and contents. The walk skips `.git`, `node_modules`, `__pycache__`, `.venv`, `venv`, and `dist`, and it skips symlinks. A walk that exceeds 5,000 files or 32 MiB, or that cannot read a file, uses the fingerprint `incomplete`. That stamp never matches, including against itself, and `manage status` warns. `manage done` then returns `rejected_audit_stale`.
+
+While native continuation is on, turn and wake budgets stay advisory. When `turns_used` or `wake_ticks` reaches its budget and the goal is still pursuing, `manage status` and `manage doctor` print `ACTION REQUIRED` telling the user to pause the native goal. Doctor records a warning and still exits 0 when that is the only finding. The stop hook does not set `budget-limited` and does not emit a followup in that mode. `manage done` is still allowed when the other gates pass.
 
 `/cursor-goal` still does **not** invoke the Cursor Plan Mode UI, `ce-plan`, `/review`, `/review-bugbot`, `/review-security`, or thermo-nuclear review. Those wait on the user (which stalls unattended continuation) or add a second checker that can refuse a goal whose condition is already met.
 

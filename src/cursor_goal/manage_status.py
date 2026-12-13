@@ -8,15 +8,18 @@ import sys
 from typing import Any
 
 from cursor_goal.doctor import _validation_mode, _wake_loop_shell_hint
+from cursor_goal.goal_schema import advisory_budget_action
 from cursor_goal.path_trust import refuse_if_data_dir_insecure
 from cursor_goal.state import (
     BLOCK_STREAK_REQUIRED,
+    INCOMPLETE_TREE_FINGERPRINT,
     CorruptGoalError,
     GoalLockTimeoutError,
     GoalState,
+    compute_tree_fingerprint,
     has_audit_confirm_signal,
 )
-from cursor_goal.validation import is_broad_condition, redact_command, redact_secrets
+from cursor_goal.validation import is_broad_scope, redact_command, redact_secrets
 from cursor_goal.wake import NOTIFY_PATTERN, wake_enabled
 
 
@@ -119,6 +122,24 @@ def _print_continuation(state: GoalState, wake_info: dict[str, Any]) -> bool:
     return False
 
 
+def _print_advisory_budget(state: GoalState) -> None:
+    message = advisory_budget_action(state)
+    if message is None:
+        return
+    print(f"  {message}")
+
+
+def _print_incomplete_tree(state: GoalState) -> None:
+    workdir = state.workdir.strip() or None
+    current = compute_tree_fingerprint(cwd=workdir)
+    if current != INCOMPLETE_TREE_FINGERPRINT:
+        return
+    print(
+        "  Warning: tree fingerprint is incomplete. "
+        "Use a git work tree or a smaller directory before CLEAR can stick."
+    )
+
+
 def _print_verdicts(state: GoalState) -> None:
     if state.last_reason:
         print(f"  Last evaluation: {redact_secrets(state.last_reason, max_chars=500)}")
@@ -126,7 +147,7 @@ def _print_verdicts(state: GoalState) -> None:
         print(f"  Last verdict: {state.last_eval_verdict}")
     if state.last_audit_verdict:
         print(f"  Last audit: {state.last_audit_verdict}")
-    if is_broad_condition(state.condition):
+    if is_broad_scope(state.condition, state.validation_command):
         print("  Audit scope: broad (confirm-pass required)")
         confirm_line = "CLEAR" if has_audit_confirm_signal() else "missing"
         print(f"  Confirm audit: {confirm_line}")
@@ -160,6 +181,8 @@ def cmd_status(_argv: list[str]) -> int:
     print(f"  Native continuation: {str(state.native_continuation).lower()}")
     print(f"  Shell ok: {str(state.shell_ok).lower()}")
     _print_validation_lines(state)
+    _print_advisory_budget(state)
+    _print_incomplete_tree(state)
     _print_wake_service(state, wake_info)
     not_ready = _print_continuation(state, wake_info)
     _print_verdicts(state)

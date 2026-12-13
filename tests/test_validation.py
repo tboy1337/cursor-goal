@@ -520,6 +520,19 @@ def test_is_broad_condition_production_audit_vs_tests() -> None:
     assert is_broad_condition("all tests pass") is False
     assert is_broad_condition("fix the login bug") is False
     assert is_broad_condition("") is False
+    assert is_broad_condition("fix all flaky tests and make CI green") is True
+
+
+def test_is_broad_scope_depends_on_validation_command() -> None:
+    from cursor_goal.validation import is_broad_scope
+
+    example = "fix all flaky tests and make CI green"
+    assert is_broad_scope(example, "") is True
+    assert is_broad_scope(example, "pytest") is True
+    assert is_broad_scope("all tests pass", "") is True
+    assert is_broad_scope("all tests pass", "pytest") is False
+    assert is_broad_scope("fix the login bug", "") is True
+    assert is_broad_scope("fix the login bug", "pytest") is False
 
 
 @given(st.text(max_size=400))

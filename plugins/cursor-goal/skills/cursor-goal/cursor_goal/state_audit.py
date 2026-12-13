@@ -22,6 +22,7 @@ from cursor_goal.state import (  # isort: skip  # pylint: disable=cyclic-import,
     atomic_write_text,
     audit_confirm_flag_path,
     audit_flag_path,
+    INCOMPLETE_TREE_FINGERPRINT,
     compute_tree_fingerprint,
     data_dir,
     goal_lock,
@@ -193,10 +194,32 @@ def _read_audit_flag_unlocked() -> dict[str, Any] | None:
     return raw
 
 
+def _stored_tree_fingerprint_matches(stored: str, current: str, *, label: str) -> bool:
+    """True when two fingerprints name the same complete tree."""
+    if INCOMPLETE_TREE_FINGERPRINT in (stored, current):
+        logger.info(
+            "%s tree fingerprint incomplete stored=%s current=%s",
+            label,
+            stored[:16],
+            current[:16],
+        )
+        return False
+    if stored != current:
+        logger.info(
+            "%s tree fingerprint mismatch stored=%s current=%s",
+            label,
+            stored[:16],
+            current[:16],
+        )
+        return False
+    return True
+
+
 def _audit_fingerprint_matches_unlocked(state: GoalState) -> bool:
     """True when the CLEAR flag's tree fingerprint still matches *state*'s tree.
 
     Missing ``tree_fingerprint`` (pre-4.3.0 flags) is fail-closed (stale).
+    The ``incomplete`` sentinel never matches, including against itself.
     """
     raw = _read_audit_flag_unlocked()
     if raw is None:
@@ -206,14 +229,7 @@ def _audit_fingerprint_matches_unlocked(state: GoalState) -> bool:
         logger.warning("Audit CLEAR missing tree_fingerprint; treating as stale")
         return False
     current = compute_tree_fingerprint(cwd=_fingerprint_cwd_for_state(state))
-    if stored != current:
-        logger.info(
-            "Audit tree fingerprint mismatch stored=%s current=%s",
-            stored[:16],
-            current[:16],
-        )
-        return False
-    return True
+    return _stored_tree_fingerprint_matches(stored, current, label="Audit")
 
 
 def _read_audit_confirm_flag_unlocked() -> dict[str, Any] | None:
@@ -241,14 +257,7 @@ def _audit_confirm_fingerprint_matches_unlocked(state: GoalState) -> bool:
         )
         return False
     current = compute_tree_fingerprint(cwd=_fingerprint_cwd_for_state(state))
-    if stored != current:
-        logger.info(
-            "Audit confirm tree fingerprint mismatch stored=%s current=%s",
-            stored[:16],
-            current[:16],
-        )
-        return False
-    return True
+    return _stored_tree_fingerprint_matches(stored, current, label="Audit confirm")
 
 
 def _has_bound_signal_unlocked(

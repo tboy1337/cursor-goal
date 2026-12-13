@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 import cursor_goal.wake as wake_mod
+from cursor_goal import manage_status as status_mod
+from cursor_goal.state import INCOMPLETE_TREE_FINGERPRINT, update_goal_fields
 from tests.conftest import (
     explored_clear_text,
     load_goal_json,
@@ -755,11 +757,12 @@ def test_manage_done_without_signal(goal_home: Path) -> None:
 
 
 def test_manage_done_with_signal(goal_home: Path) -> None:
-    run_cli("manage", "create", "test condition")
+    run_cli("manage", "create", "test condition", "--test", "pytest")
     run_cli("manage", "pause")
     run_cli("manage", "resume")
     run_cli("eval", "parse-result", "YES: ready")
     run_cli("eval", "parse-audit", "CLEAR: nothing in-scope remains")
+    update_goal_fields(last_validation_exit_code=0)
     code, out, _err = run_cli("manage", "done")
     assert code == 0
     data = load_goal_json(goal_home)
@@ -768,6 +771,105 @@ def test_manage_done_with_signal(goal_home: Path) -> None:
     assert "Goal achieved" in out
     assert not (goal_home / "goal-eval-done").exists()
     assert not (goal_home / "goal-audit-clear").exists()
+
+
+def test_manage_done_rejects_nonzero_validation(goal_home: Path) -> None:
+    run_cli("manage", "create", "all tests pass", "--test", "pytest")
+    update_goal_fields(last_validation_exit_code=1)
+    assert run_cli("eval", "parse-result", "YES: ready")[0] == 0
+    assert run_cli("eval", "parse-audit", "CLEAR: nothing remains")[0] == 0
+    code, _out, err = run_cli("manage", "done")
+    assert code == 1
+    assert "REJECTED" in err
+    assert "exit is 1" in err
+    assert "eval validate" in err
+    data = load_goal_json(goal_home)
+    assert data["status"] == "pursuing"
+    assert (goal_home / "goal-eval-done").is_file()
+    assert (goal_home / "goal-audit-clear").is_file()
+
+
+def test_manage_done_rejects_never_run_validation(goal_home: Path) -> None:
+    run_cli("manage", "create", "all tests pass", "--test", "pytest")
+    assert run_cli("eval", "parse-result", "YES: ready")[0] == 0
+    assert run_cli("eval", "parse-audit", "CLEAR: nothing remains")[0] == 0
+    code, _out, err = run_cli("manage", "done")
+    assert code == 1
+    assert "REJECTED" in err
+    assert "has not been run" in err
+    assert load_goal_json(goal_home)["status"] == "pursuing"
+    assert (goal_home / "goal-eval-done").is_file()
+
+
+def test_manage_done_force_allows_failed_validation(goal_home: Path) -> None:
+    run_cli("manage", "create", "all tests pass", "--test", "pytest")
+    update_goal_fields(last_validation_exit_code=1)
+    assert run_cli("eval", "parse-result", "YES: ready")[0] == 0
+    assert run_cli("eval", "parse-audit", "CLEAR: nothing remains")[0] == 0
+    code, _out, err = run_cli("manage", "done", "--force")
+    assert code == 0
+    assert "force" in err.lower()
+    assert load_goal_json(goal_home)["status"] == "achieved"
+
+
+def test_manage_done_nongit_edit_after_clear_is_stale(
+    goal_home: Path, tmp_path: Path
+) -> None:
+    work = tmp_path / "plain"
+    work.mkdir()
+    target = work / "a.txt"
+    target.write_text("a\n", encoding="utf-8")
+    assert (
+        run_cli(
+            "manage",
+            "create",
+            "all tests pass",
+            "--test",
+            "pytest",
+            "--workdir",
+            str(work),
+        )[0]
+        == 0
+    )
+    update_goal_fields(last_validation_exit_code=0)
+    assert run_cli("eval", "parse-result", "YES: ready")[0] == 0
+    assert run_cli("eval", "parse-audit", "CLEAR: nothing remains")[0] == 0
+    target.write_text("b\n", encoding="utf-8")
+    code, _out, err = run_cli("manage", "done")
+    assert code == 1
+    assert "REJECTED" in err
+    assert "tree changed" in err.lower() or "spawn goal-auditor" in err.lower()
+    assert load_goal_json(goal_home)["status"] == "pursuing"
+
+
+def test_manage_status_and_doctor_warn_on_native_budget(goal_home: Path) -> None:
+    assert run_cli("manage", "create", "test condition", "--budget", "2")[0] == 0
+    update_goal_fields(native_continuation=True, turns_used=2)
+    code, out, _err = run_cli("manage", "status")
+    assert code == 0
+    assert "ACTION REQUIRED" in out
+    assert "advisory budget exhausted" in out
+    code, out, err = run_cli("manage", "doctor")
+    assert code == 0
+    combined = out + err
+    assert "ACTION REQUIRED" in combined
+    assert "FAILED" not in combined
+    assert load_goal_json(goal_home)["status"] == "pursuing"
+
+
+def test_manage_status_warns_when_tree_fingerprint_incomplete(
+    goal_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert run_cli("manage", "create", "test condition", "--test", "pytest")[0] == 0
+    monkeypatch.setattr(
+        status_mod,
+        "compute_tree_fingerprint",
+        lambda **_kwargs: INCOMPLETE_TREE_FINGERPRINT,
+    )
+    code, out, _err = run_cli("manage", "status")
+    assert code == 0
+    assert "tree fingerprint is incomplete" in out
+    assert load_goal_json(goal_home)["status"] == "pursuing"
 
 
 def test_manage_done_yes_without_audit_rejected(goal_home: Path) -> None:
@@ -799,11 +901,14 @@ def test_manage_done_rejected_when_tree_changed_since_clear(
         "manage",
         "create",
         "test condition",
+        "--test",
+        "pytest",
         "--workdir",
         str(work),
     )
     run_cli("eval", "parse-result", "YES: ready")
     assert run_cli("eval", "parse-audit", "CLEAR: nothing in-scope remains")[0] == 0
+    update_goal_fields(last_validation_exit_code=0)
     (work / "extra.txt").write_text("drift\n", encoding="utf-8")
     code, _out, err = run_cli("manage", "done")
     assert code == 1
@@ -2067,7 +2172,7 @@ def test_manage_blocked_errors(goal_home: Path) -> None:
 def test_manage_update_invalidates_protocol(goal_home: Path) -> None:
     from cursor_goal.stop import handle_stop
 
-    assert run_cli("manage", "create", "old outcome")[0] == 0
+    assert run_cli("manage", "create", "old outcome", "--test", "pytest")[0] == 0
     created = load_goal_json(goal_home)["created_at"]
     run_cli("eval", "parse-audit", "CLEAR: nothing in-scope remains")
     run_cli("eval", "parse-result", "YES: done")

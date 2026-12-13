@@ -934,6 +934,25 @@ def test_plugin_vendored_package_imports() -> None:
     assert "plugins/cursor-goal/skills/cursor-goal/cursor_goal" in printed
 
 
+def test_shell_scripts_are_executable_in_git() -> None:
+    """Fresh Unix clones must be able to run ./scripts/*.sh."""
+    root = Path(__file__).resolve().parents[1]
+    completed = subprocess.run(
+        ["git", "ls-files", "-s", "--", "scripts/*.sh"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stderr
+    lines = [line for line in completed.stdout.splitlines() if line.strip()]
+    assert lines
+    for line in lines:
+        mode = line.split(maxsplit=1)[0]
+        assert mode == "100755", line
+
+
 def test_classic_installers_target_cursor_goal_not_goal() -> None:
     """v5 dest is ~/.cursor/skills/cursor-goal; backups live under ~/.cursor-goal."""
     root = Path(__file__).resolve().parents[1]

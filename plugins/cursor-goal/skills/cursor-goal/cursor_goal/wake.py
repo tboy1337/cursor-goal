@@ -54,7 +54,7 @@ from cursor_goal.validation import (
     BUDGET_WRAPUP_RULE,
     NO_AGENT_PAUSE_RULE,
     condition_prompt_block,
-    is_broad_condition,
+    is_broad_scope,
 )
 from cursor_goal.wake_config import (
     _aware_utc,
@@ -245,7 +245,7 @@ def _followup_prompt() -> str:
         take_condition_updated_pending()
     block = condition_prompt_block(state.condition, objective_updated=updated)
     broad_note = ""
-    if is_broad_condition(state.condition):
+    if is_broad_scope(state.condition, state.validation_command):
         broad_note = (
             " Broad condition: after a primary CLEAR, spawn a new "
             "goal-auditor with eval audit-prompt --confirm and "

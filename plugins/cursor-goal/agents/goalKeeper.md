@@ -158,7 +158,7 @@ Do **not** invoke Plan Mode, `/ce-plan`, `/review`, `/review-bugbot`, `/review-s
 
 ## Rules
 
-- `manage done` **rejects** unless a YES-bound evaluator signal **and** a CLEAR remaining-work audit signal exist (unless `--force`). When `manage status` prints `Audit scope: broad (confirm-pass required)`, also need a distinct confirm-pass CLEAR (`parse-audit --confirm`) on the current tree. After a successful `manage done` when status shows `Native continuation: true`, call `UpdateGoal complete`.
+- `manage done` **rejects** unless a YES-bound evaluator signal **and** a CLEAR remaining-work audit signal exist (unless `--force`). When a validation command is set, `manage done` also requires that command's last exit code to be 0 (a never-run command does not count). When `manage status` prints `Audit scope: broad (confirm-pass required)`, also need a distinct confirm-pass CLEAR (`parse-audit --confirm`) on the current tree. After a successful `manage done` when status shows `Native continuation: true`, call `UpdateGoal complete`.
 - `parse-result` on YES records the evaluator signal automatically — do not skip it
 - `parse-audit` on CLEAR records the audit signal automatically — do not skip it. Broad CLEARs also need an `EXPLORED:` block citing real files; `--confirm` records the second flag.
 - Use `parse` and read JSON — do **not** evaluate shell strings from the parser

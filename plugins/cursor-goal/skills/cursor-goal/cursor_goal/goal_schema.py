@@ -493,13 +493,27 @@ class GoalState:  # pylint: disable=too-many-instance-attributes
         validation_command = _clamp_field_chars(
             "validation_command", str(data.get("validation_command") or "")
         )
-        if (
-            status == "pursuing"
-            and active
-            and budgets_exhausted(turns_used, turn_budget, wake_ticks, wake_budget)
-        ):
+        exhausted = budgets_exhausted(turns_used, turn_budget, wake_ticks, wake_budget)
+        native = flags["native_continuation"]
+        if status == "pursuing" and active and exhausted and not native:
+            logger.info(
+                "Load marks budget-limited turns=%s/%s wake=%s/%s",
+                turns_used,
+                turn_budget,
+                wake_ticks,
+                wake_budget,
+            )
             status = "budget-limited"
             active = False
+        elif status == "pursuing" and active and exhausted and native:
+            logger.info(
+                "Native continuation stays pursuing after advisory budget "
+                "turns=%s/%s wake=%s/%s",
+                turns_used,
+                turn_budget,
+                wake_ticks,
+                wake_budget,
+            )
         return cls(
             active=active,
             condition=condition,
@@ -547,3 +561,26 @@ class GoalState:  # pylint: disable=too-many-instance-attributes
             f"{self.condition}\0{self.created_at}\0{self.validation_command}"
         ).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()[:32]
+
+
+def advisory_budget_action(state: GoalState) -> str | None:
+    """Return the native-budget pause line, or None when the budget still holds.
+
+    Native continuation cannot be stopped from this process. The line is a
+    request for the user to pause the goal. ``manage done`` stays allowed.
+    """
+    if not state.native_continuation or state.status != "pursuing":
+        return None
+    if not budgets_exhausted(
+        state.turns_used,
+        state.turn_budget,
+        state.wake_ticks,
+        state.wake_budget,
+    ):
+        return None
+    return (
+        "ACTION REQUIRED: advisory budget exhausted "
+        f"({state.turns_used}/{state.turn_budget} turns, "
+        f"{state.wake_ticks}/{state.wake_budget} wake). "
+        "The user must pause the native goal."
+    )

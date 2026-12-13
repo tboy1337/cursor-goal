@@ -7,7 +7,7 @@ from pathlib import Path
 
 from cursor_goal.logging_config import get_logger
 from cursor_goal.state import GoalState, assert_workdir_usable
-from cursor_goal.validation import is_broad_condition
+from cursor_goal.validation import is_broad_scope
 
 logger = get_logger("cursor_goal.eval")
 
@@ -166,7 +166,7 @@ def maybe_reject_broad_clear(
     """Downgrade a broad CLEAR without EXPLORED evidence to UNCLEAR."""
     if verdict != "CLEAR" or state is None:
         return verdict, reason
-    if not is_broad_condition(state.condition):
+    if not is_broad_scope(state.condition, state.validation_command):
         return verdict, reason
     ok, why = broad_clear_evidence_ok(result, roots=_audit_evidence_roots(state))
     if ok:

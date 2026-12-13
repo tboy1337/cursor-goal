@@ -44,7 +44,7 @@ from cursor_goal.state import (
 from cursor_goal.validation import (
     FIDELITY_RULE,
     condition_prompt_block,
-    is_broad_condition,
+    is_broad_scope,
     redact_command,
     redact_secrets,
     resolve_validation_timeout_sec,
@@ -170,7 +170,7 @@ def _build_validation_section(state: GoalState) -> str:
 def _build_audit_section(state: GoalState) -> str:
     """Render remaining-work audit evidence for the evaluator prompt."""
     last = state.last_audit_verdict or "none"
-    broad = is_broad_condition(state.condition)
+    broad = is_broad_scope(state.condition, state.validation_command)
     if has_audit_signal():
         if broad:
             if has_audit_confirm_signal():
@@ -342,7 +342,7 @@ def cmd_audit_prompt(argv: list[str]) -> int:
     logger.info(
         "audit-prompt confirm=%s broad=%s chars=%s",
         confirm,
-        is_broad_condition(state.condition),
+        is_broad_scope(state.condition, state.validation_command),
         len(prompt),
     )
     _emit_prompt(prompt)
@@ -351,7 +351,7 @@ def cmd_audit_prompt(argv: list[str]) -> int:
 
 def _audit_prompt_text(state: GoalState, *, confirm: bool) -> str:
     """Build the remaining-work auditor prompt for *state*."""
-    broad = is_broad_condition(state.condition)
+    broad = is_broad_scope(state.condition, state.validation_command)
     header = (
         "You are a remaining-work auditor (new chat), not the worker and "
         "not the YES/NO evaluator. Inspect the workspace as a new plan-mode "
@@ -775,7 +775,7 @@ def _auto_confirm_pass(*, confirm: bool, verdict: str, state: GoalState | None) 
     """
     if confirm or verdict != "CLEAR" or state is None:
         return False
-    if not is_broad_condition(state.condition):
+    if not is_broad_scope(state.condition, state.validation_command):
         return False
     if not has_audit_signal():
         return False

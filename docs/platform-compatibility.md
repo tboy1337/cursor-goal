@@ -105,7 +105,7 @@ Paths below are `…/run_goal.py` (classic or `manage harness-cmd`). `cursor-goa
 | `resume` | Resume a paused or blocked goal |
 | `update "<condition>"` | Change the condition in place (invalidates CLEAR+YES) |
 | `blocked "<reason>"` | Record an impasse. Exit 0 and `Goal blocked after N consecutive turns` when status becomes `blocked` (third same reason). Exit 1 and `Block recorded (N/3)` while status stays `pursuing` (the streak was stored). Exit 1 with `Cannot record blocked` or `No active goal` means nothing was stored |
-| `done` | Mark achieved (YES + CLEAR; broad also needs confirm-pass). `--force` is logged recovery |
+| `done` | Mark achieved (YES + CLEAR; validation exit 0 when a command is set; broad also needs confirm-pass). `--force` is logged recovery |
 | `clear` | Remove the goal |
 
 ### `eval`
