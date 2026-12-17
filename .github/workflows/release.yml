@@ -245,28 +245,11 @@ jobs:
         with:
           subject-path: "dist/*.whl,dist/*.tar.gz"
 
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; skip"
-            exit 0
-          fi
-          NOTES="$(printf '%s\n' \
-            "## cursor-goal ${TAG}" \
-            "" \
-            "### Install for Cursor (required)" \
-            "1. Download the **source** archive or clone \`--branch ${TAG}\`" \
-            "2. Run \`./scripts/install-goal.sh\` or \`scripts/install-goal.ps1\`" \
-            "3. Or import this **git repository / tag** in Cursor Dashboard → Plugins (Teams marketplace) — there is no separate plugin zip artifact" \
-            "" \
-            "The attached \`.whl\` / sdist are for **development** (\`pip install\`) only — they do **not** register the Cursor skill, agents, or stop hook." \
-            "" \
-            "See [docs/install.md](https://github.com/tboy1337/cursor-goal/blob/${TAG}/docs/install.md)." \
-          )"
-          gh release create "$TAG" \
-            --title "cursor-goal ${TAG}" \
-            --notes "$NOTES" \
-            dist/*
+        run: python scripts/publish_release.py --dist-ready

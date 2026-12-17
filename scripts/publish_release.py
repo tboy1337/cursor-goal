@@ -7,7 +7,9 @@ exist, so a cancelled CI run cannot leave ``vX.Y.Z`` unpublished.
 
 Usage (repo root):
   py -3 scripts/publish_release.py
-  py -3 scripts/publish_release.py --dry-run
+  py -3 scripts/publish_release.py --plan-only
+  py -3 scripts/publish_release.py --build-only
+  py -3 scripts/publish_release.py --dist-ready
 """
 
 from __future__ import annotations
@@ -133,8 +135,23 @@ def _build_dist(root: Path) -> list[Path]:
     return [*artifacts, sums]
 
 
-def _publish(root: Path, tag: str, target: str) -> None:
-    artifacts = _build_dist(root)
+def _dist_files(root: Path) -> list[Path]:
+    dist = root / "dist"
+    if not dist.is_dir():
+        raise RuntimeError(f"missing dist directory: {dist}")
+    artifacts = sorted(path for path in dist.iterdir() if path.is_file())
+    packages = [
+        path
+        for path in artifacts
+        if path.suffix == ".whl" or path.name.endswith(".tar.gz")
+    ]
+    if not packages:
+        raise RuntimeError(f"no wheel or sdist in {dist}")
+    LOG.info("using %s existing dist file(s)", len(artifacts))
+    return artifacts
+
+
+def _create_release(root: Path, tag: str, target: str, artifacts: list[Path]) -> None:
     cmd = [
         "gh",
         "release",
@@ -153,6 +170,10 @@ def _publish(root: Path, tag: str, target: str) -> None:
         LOG.error("gh release create failed: %s", created.stderr.strip())
         raise RuntimeError(f"gh release create {tag} failed")
     LOG.info("created GitHub release %s at %s", tag, target)
+
+
+def _publish(root: Path, tag: str, target: str) -> None:
+    _create_release(root, tag, target, _build_dist(root))
 
 
 def _repair_tag(root: Path, tag: str) -> None:
@@ -187,8 +208,33 @@ def _ensure_version_sync(root: Path) -> None:
     LOG.info("%s", checked.stdout.strip())
 
 
-def publish_current_version(root: Path, *, dry_run: bool) -> int:
-    """Publish ``pyproject.toml``'s version when the redundant probes allow it."""
+def _apply_plan(root: Path, tag: str, plan: str, mode: str) -> bool:
+    """Carry out *plan*. Return True when the release should be re-probed."""
+    if plan == PLAN_REPAIR_TAG:
+        _repair_tag(root, tag)
+        return True
+    if plan != PLAN_PUBLISH:
+        raise RuntimeError(f"unknown publication plan {plan}")
+    if mode == "build-only":
+        _build_dist(root)
+        LOG.info(
+            "build-only wrote dist for %s; release is created by --dist-ready", tag
+        )
+        return False
+    if mode == "dist-ready":
+        _create_release(root, tag, _head_sha(root), _dist_files(root))
+        return True
+    _publish(root, tag, _head_sha(root))
+    return True
+
+
+def publish_current_version(root: Path, *, mode: str) -> int:
+    """Publish ``pyproject.toml``'s version when the redundant probes allow it.
+
+    *mode* is ``full``, ``plan-only``, ``dry-run``, ``build-only``, or ``dist-ready``.
+    CI builds with ``build-only``, attests the artifacts, then uploads them with
+    ``dist-ready``.
+    """
     _ensure_version_sync(root)
     version = parse_pyproject_version_text(
         (root / "pyproject.toml").read_text(encoding="utf-8")
@@ -196,23 +242,21 @@ def publish_current_version(root: Path, *, dry_run: bool) -> int:
     tag = f"v{version}"
     github, remote, local = probe_release(root, tag)
     plan = publication_plan(github_release=github, remote_tag=remote, local_tag=local)
-    LOG.info("publication plan=%s tag=%s dry_run=%s", plan, tag, dry_run)
+    LOG.info("publication plan=%s tag=%s mode=%s", plan, tag, mode)
+    if mode == "plan-only":
+        print(plan)
+        return 1 if plan == PLAN_ABORT else 0
     if plan == PLAN_ABORT:
         LOG.error("refusing to publish %s without two successful remote probes", tag)
         return 1
     if plan == PLAN_SKIP:
         LOG.info("%s is already published", tag)
         return 0
-    if dry_run:
+    if mode == "dry-run":
         LOG.info("dry-run would %s %s", plan, tag)
         return 0
-    if plan == PLAN_PUBLISH:
-        _publish(root, tag, _head_sha(root))
-    elif plan == PLAN_REPAIR_TAG:
-        _repair_tag(root, tag)
-    else:
-        LOG.error("unknown publication plan %s", plan)
-        return 1
+    if not _apply_plan(root, tag, plan, mode):
+        return 0
     confirmed_github, confirmed_remote, confirmed_local = probe_release(root, tag)
     confirmed = publication_plan(
         github_release=confirmed_github,
@@ -226,12 +270,45 @@ def publish_current_version(root: Path, *, dry_run: bool) -> int:
     return 0
 
 
+def _mode_from_args(args: argparse.Namespace) -> str:
+    selected = [
+        name
+        for name, enabled in (
+            ("plan-only", args.plan_only),
+            ("dry-run", args.dry_run),
+            ("build-only", args.build_only),
+            ("dist-ready", args.dist_ready),
+        )
+        if enabled
+    ]
+    if len(selected) > 1:
+        raise ValueError(f"choose one publish mode, got {selected}")
+    if not selected:
+        return "full"
+    return selected[0]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--plan-only",
+        action="store_true",
+        help="Print skip, publish, repair-tag, or abort. Exit 1 on abort.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Probe and print the plan without creating a release",
+        help="Probe and log the plan without creating a release",
+    )
+    parser.add_argument(
+        "--build-only",
+        action="store_true",
+        help="Write dist artifacts when a release is needed; do not upload",
+    )
+    parser.add_argument(
+        "--dist-ready",
+        action="store_true",
+        help="Upload the existing dist directory after attestation",
     )
     args = parser.parse_args(argv)
     logging.basicConfig(
@@ -239,8 +316,8 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     try:
-        return publish_current_version(_repo_root(), dry_run=args.dry_run)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return publish_current_version(_repo_root(), mode=_mode_from_args(args))
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as exc:
         LOG.error("%s", exc)
         return 1
 

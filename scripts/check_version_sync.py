@@ -107,8 +107,9 @@ def classify_local_tag(*, returncode: int) -> str:
     if returncode == 0:
         LOG.info("local tag probe exists")
         return PROBE_EXISTS
-    if returncode == 1:
-        LOG.info("local tag probe missing")
+    # git rev-parse --verify exits 128 when the tag ref is absent.
+    if returncode in {1, 128}:
+        LOG.info("local tag probe missing exit=%s", returncode)
         return PROBE_MISSING
     LOG.warning("local tag probe failed exit=%s", returncode)
     return PROBE_ERROR

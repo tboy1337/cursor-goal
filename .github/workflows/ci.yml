@@ -7,8 +7,8 @@ on:
 
 # Test jobs cancel when a newer push starts. Publish uses its own group
 # with cancel-in-progress false so a follow-up push cannot abort
-# `gh release create`. A later green main push still publishes when the
-# tag is missing (see scripts/check_version_sync.py).
+# scripts/publish_release.py. A later green main push still publishes when
+# the tag is missing (see scripts/check_version_sync.py).
 
 # Publish job needs write; existing jobs pin contents:read (job perms cannot
 # exceed workflow-level, so write is declared here and restricted per job).
@@ -247,41 +247,16 @@ jobs:
             else
               echo "No previous SHA (new branch or missing github.event.before)"
             fi
-            PROBE_JSON="$(
-              GITHUB_OUTPUT= python scripts/check_version_sync.py --detect-bump \
-                --event-name "${EVENT_NAME}" \
-                --ref "${GIT_REF}" \
-                --release-exists 0 \
-                "${PREV_ARGS[@]}"
-            )"
-            CURRENT="$(
-              printf '%s\n' "${PROBE_JSON}" | tail -n 1 \
-                | python -c "import json,sys; print(json.load(sys.stdin)['current'])"
-            )"
-            TAG="v${CURRENT}"
-            TAG_EXISTS=0
-            if git ls-remote --tags origin "refs/tags/${TAG}" | grep -Eq "[[:space:]]refs/tags/${TAG}$"; then
-              TAG_EXISTS=1
-              echo "Git tag ${TAG} already exists"
-            else
-              echo "Git tag ${TAG} does not exist"
-            fi
-            set +e
-            VIEW_OUT="$(gh release view "${TAG}" 2>&1)"
-            VIEW_EC=$?
-            set -e
-            if [ "${VIEW_EC}" -eq 0 ]; then
-              RELEASE_EXISTS=1
-              echo "GitHub release ${TAG} already exists"
-            elif [ "${TAG_EXISTS}" -eq 1 ]; then
-              RELEASE_EXISTS=1
-              echo "Git tag ${TAG} already exists; skipping release"
-            elif printf '%s' "${VIEW_OUT}" | grep -Eqi 'release not found|HTTP 404|Not Found'; then
-              echo "GitHub release ${TAG} does not exist"
-            else
-              printf '%s\n' "${VIEW_OUT}" >&2
-              exit "${VIEW_EC}"
-            fi
+            PLAN="$(python scripts/publish_release.py --plan-only)"
+            echo "publish_release plan=${PLAN}"
+            case "${PLAN}" in
+              skip) RELEASE_EXISTS=1 ;;
+              publish|repair-tag) RELEASE_EXISTS=0 ;;
+              *)
+                echo "release probe failed: ${PLAN}" >&2
+                exit 1
+                ;;
+            esac
           else
             echo "Not a push to main (${EVENT_NAME} ${GIT_REF}); no release"
           fi
@@ -320,48 +295,21 @@ jobs:
           cache: pip
 
       - name: Install build tools
-        run: |
-          pip install -e ".[dev]"
-          pip install build
+        run: pip install -e ".[dev]"
 
-      - name: Build sdist and wheel
-        run: python -m build
-
-      - name: Checksums
-        run: |
-          cd dist
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+      - name: Build release artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/publish_release.py --build-only
 
       - name: Generate build provenance attestation
+        if: hashFiles('dist/*.whl') != ''
         uses: actions/attest@v4
         with:
           subject-path: "dist/*.whl,dist/*.tar.gz"
 
-      - name: Create GitHub Release
+      - name: Publish GitHub Release
+        if: hashFiles('dist/*.whl') != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.detect-version-bump.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists; skip"
-            exit 0
-          fi
-          NOTES="$(printf '%s\n' \
-            "## cursor-goal ${TAG}" \
-            "" \
-            "### Install for Cursor (required)" \
-            "1. Download the **source** archive or clone \`--branch ${TAG}\`" \
-            "2. Run \`./scripts/install-goal.sh\` or \`scripts/install-goal.ps1\`" \
-            "3. Or import this **git repository / tag** in Cursor Dashboard → Plugins (Teams marketplace) — there is no separate plugin zip artifact" \
-            "" \
-            "The attached \`.whl\` / sdist are for **development** (\`pip install\`) only — they do **not** register the Cursor skill, agents, or stop hook." \
-            "" \
-            "See [docs/install.md](https://github.com/tboy1337/cursor-goal/blob/${TAG}/docs/install.md)." \
-          )"
-          gh release create "${TAG}" \
-            --target "${GITHUB_SHA}" \
-            --title "cursor-goal ${TAG}" \
-            --notes "${NOTES}" \
-            dist/*
+        run: python scripts/publish_release.py --dist-ready

@@ -659,6 +659,19 @@ def test_pip_audit_scopes_to_this_project_not_the_environment() -> None:
     assert rel.count("pip-audit -r scripts/pip-audit-requirements.txt") == 3
 
 
+def test_ci_publishes_through_publish_release_script() -> None:
+    """CI and the tag workflow upload with scripts/publish_release.py."""
+    root = Path(__file__).resolve().parents[1]
+    ci = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    rel = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "python scripts/publish_release.py --plan-only" in ci
+    assert "python scripts/publish_release.py --build-only" in ci
+    assert "python scripts/publish_release.py --dist-ready" in ci
+    assert "python scripts/publish_release.py --dist-ready" in rel
+    assert "gh release create" not in ci
+    assert "gh release create" not in rel
+
+
 def test_ci_publish_survives_a_later_push() -> None:
     """A follow-up push must not cancel gh release create."""
     root = Path(__file__).resolve().parents[1]
@@ -892,7 +905,8 @@ def test_release_probe_classifiers() -> None:
     assert mod.classify_ls_remote(returncode=2, stdout="") == "error"
     assert mod.classify_local_tag(returncode=0) == "exists"
     assert mod.classify_local_tag(returncode=1) == "missing"
-    assert mod.classify_local_tag(returncode=128) == "error"
+    assert mod.classify_local_tag(returncode=128) == "missing"
+    assert mod.classify_local_tag(returncode=2) == "error"
     assert mod.classify_gh_release(returncode=0, stdout="ok", stderr="") == "exists"
     assert (
         mod.classify_gh_release(returncode=1, stdout="", stderr="release not found")
