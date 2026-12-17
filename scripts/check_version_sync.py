@@ -9,7 +9,9 @@ Checks:
 
 ``--detect-bump`` compares the current pyproject version to a previous
 checkout (CI uses ``github.event.before``) and prints a JSON decision for
-auto-release. Default invocation remains the sync check.
+auto-release. A push to ``main`` still releases when ``vX.Y.Z`` does not
+exist yet, so a cancelled or failed bump run is retried by the next green
+push. Default invocation remains the sync check.
 """
 
 from __future__ import annotations
@@ -91,10 +93,12 @@ def version_bump_decision(
 ) -> dict[str, str]:
     """Decide whether CI should cut ``vX.Y.Z`` for this push.
 
-    ``release`` only when the event is a push to ``main``, ``current`` is a
-    distinct ``X.Y.Z`` from ``previous``, and that tag/release does not
-    already exist. Missing previous (new branch, failed fetch) is
-    ``unchanged`` so CI never releases from incomplete history.
+    ``release`` when the event is a push to ``main``, ``current`` is
+    ``X.Y.Z``, a previous version was read, and that tag/release does not
+    already exist. The version does not have to change on this commit: a
+    later green push retries a bump whose CI was cancelled or failed.
+    Missing previous (new branch, failed fetch) is ``unchanged`` so CI
+    never releases from incomplete history.
     """
     tag = f"v{current}"
     result = {
@@ -119,14 +123,14 @@ def version_bump_decision(
     if previous is None or previous == "":
         LOG.info("decision=unchanged (no previous version)")
         return result
-    if previous == current:
-        LOG.info("decision=unchanged (version %s not changed)", current)
-        return result
     if release_exists:
         result["decision"] = DECISION_SKIP_EXISTS
         LOG.info("decision=skip_exists (%s already released)", tag)
         return result
     result["decision"] = DECISION_RELEASE
+    if previous == current:
+        LOG.info("decision=release unpublished %s (version unchanged)", tag)
+        return result
     LOG.info("decision=release %s -> %s (%s)", previous, current, tag)
     return result
 

@@ -5,9 +5,10 @@ on:
     branches: [main, testing]
   pull_request:
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+# Test jobs cancel when a newer push starts. Publish uses its own group
+# with cancel-in-progress false so a follow-up push cannot abort
+# `gh release create`. A later green main push still publishes when the
+# tag is missing (see scripts/check_version_sync.py).
 
 # Publish job needs write; existing jobs pin contents:read (job perms cannot
 # exceed workflow-level, so write is declared here and restricted per job).
@@ -21,6 +22,9 @@ jobs:
   harness:
     name: Linux pytest (${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-${{ github.workflow }}-harness-${{ matrix.python-version }}-${{ github.ref }}
+      cancel-in-progress: true
     timeout-minutes: 20
     permissions:
       contents: read
@@ -72,6 +76,9 @@ jobs:
   macos-install-smoke:
     name: macOS install smoke
     runs-on: macos-latest
+    concurrency:
+      group: ci-${{ github.workflow }}-macos-install-smoke-${{ github.ref }}
+      cancel-in-progress: true
     timeout-minutes: 15
     permissions:
       contents: read
@@ -87,6 +94,9 @@ jobs:
   windows-harness:
     name: Windows pytest
     runs-on: windows-latest
+    concurrency:
+      group: ci-${{ github.workflow }}-windows-harness-${{ github.ref }}
+      cancel-in-progress: true
     timeout-minutes: 25
     permissions:
       contents: read
@@ -121,6 +131,9 @@ jobs:
   macos-harness:
     name: macOS pytest
     runs-on: macos-latest
+    concurrency:
+      group: ci-${{ github.workflow }}-macos-harness-${{ github.ref }}
+      cancel-in-progress: true
     timeout-minutes: 25
     permissions:
       contents: read
@@ -153,6 +166,9 @@ jobs:
   powershell:
     name: PowerShell scripts (${{ matrix.shell }})
     runs-on: windows-latest
+    concurrency:
+      group: ci-${{ github.workflow }}-powershell-${{ matrix.shell }}-${{ github.ref }}
+      cancel-in-progress: true
     timeout-minutes: 20
     permissions:
       contents: read
@@ -190,6 +206,9 @@ jobs:
   detect-version-bump:
     name: Detect version bump
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-${{ github.workflow }}-detect-version-bump-${{ github.ref }}
+      cancel-in-progress: true
     timeout-minutes: 5
     permissions:
       contents: read
@@ -283,6 +302,9 @@ jobs:
       - detect-version-bump
     if: needs.detect-version-bump.outputs.decision == 'release'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-publish-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 15
     permissions:
       contents: write

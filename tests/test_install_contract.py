@@ -659,6 +659,18 @@ def test_pip_audit_scopes_to_this_project_not_the_environment() -> None:
     assert rel.count("pip-audit -r scripts/pip-audit-requirements.txt") == 3
 
 
+def test_ci_publish_survives_a_later_push() -> None:
+    """A follow-up push must not cancel gh release create."""
+    root = Path(__file__).resolve().parents[1]
+    ci = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    header, jobs = ci.split("jobs:", 1)
+    assert "cancel-in-progress:" not in header
+    publish = jobs.split("publish-release:", 1)[1]
+    assert "cancel-in-progress: false" in publish
+    assert "cancel-in-progress: true" not in publish
+    assert jobs.count("cancel-in-progress: true") >= 6
+
+
 def test_release_and_ci_run_complexipy_and_wake_smoke() -> None:
     """Tag-triggered release must not skip gates that CI ubuntu/harness already run."""
     root = Path(__file__).resolve().parents[1]
@@ -817,7 +829,8 @@ def test_parse_bool_flag() -> None:
     ("event_name", "ref", "current", "previous", "release_exists", "expected"),
     [
         ("push", "refs/heads/main", "4.4.0", "4.3.0", False, "release"),
-        ("push", "refs/heads/main", "4.4.0", "4.4.0", False, "unchanged"),
+        ("push", "refs/heads/main", "4.4.0", "4.4.0", False, "release"),
+        ("push", "refs/heads/main", "4.4.0", "4.4.0", True, "skip_exists"),
         ("push", "refs/heads/main", "4.4.0", "4.3.0", True, "skip_exists"),
         ("push", "refs/heads/testing", "4.4.0", "4.3.0", False, "unchanged"),
         ("pull_request", "refs/heads/main", "4.4.0", "4.3.0", False, "unchanged"),

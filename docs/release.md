@@ -61,7 +61,7 @@ Non-IDE wake smoke: `python scripts/wake-smoke.py` (also run by `scripts/verify.
    git push origin main
    ```
 
-6. [CI](../.github/workflows/ci.yml) compares this push’s `pyproject.toml` version to `github.event.before`. When the version changed, all CI jobs are green, and `vX.Y.Z` is not already a GitHub Release, the **Publish GitHub Release** job builds the sdist/wheel, writes `SHA256SUMS.txt`, generates a [Sigstore-signed build provenance attestation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations), and runs `gh release create vX.Y.Z --target <sha>` (that creates the git tag so `git clone --branch vX.Y.Z` works). `GITHUB_TOKEN` cannot start a second workflow by pushing a tag, so publish happens in the same CI run.
+6. [CI](../.github/workflows/ci.yml) compares this push’s `pyproject.toml` version to `github.event.before` and checks whether GitHub already has `vX.Y.Z`. When all CI jobs are green and that release does not exist, the **Publish GitHub Release** job builds the sdist/wheel, writes `SHA256SUMS.txt`, generates a [Sigstore-signed build provenance attestation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations), and runs `gh release create vX.Y.Z --target <sha>` (that creates the git tag so `git clone --branch vX.Y.Z` works). A later green push of the same version still publishes if the bump run was cancelled or failed before the release existed. `GITHUB_TOKEN` cannot start a second workflow by pushing a tag, so publish happens in the same CI run. Test jobs cancel when a newer push starts; the publish job does not, so a follow-up push cannot abort `gh release create`.
 
    **Fallback:** a human `git tag -a vX.Y.Z -m "cursor-goal vX.Y.Z"` + `git push origin vX.Y.Z` still runs [release.yml](../.github/workflows/release.yml) (full Linux/Windows/macOS gates, then the same publish steps). The tag must equal `v` + package version exactly.
 
@@ -71,7 +71,7 @@ Non-IDE wake smoke: `python scripts/wake-smoke.py` (also run by `scripts/verify.
    gh attestation verify cursor_goal-X.Y.Z-py3-none-any.whl --owner tboy1337
    ```
 
-Pushes to `testing`, pull requests, and commits that do not change the pyproject version do not publish. A forgotten `__init__.py` / pin bump still fails `check_version_sync.py` in CI, so there is no release.
+Pushes to `testing` and pull requests do not publish. A push to `main` whose version already has a GitHub Release does not publish again. A forgotten `__init__.py` / pin bump still fails `check_version_sync.py` in CI, so there is no release.
 
 ## Do not
 
