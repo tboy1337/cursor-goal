@@ -861,6 +861,49 @@ def test_version_bump_decision_table(
     assert result["tag"] == f"v{current}"
 
 
+@pytest.mark.parametrize(
+    ("github", "remote", "local", "expected"),
+    [
+        ("exists", "exists", "missing", "skip"),
+        ("exists", "exists", "exists", "skip"),
+        ("missing", "missing", "missing", "publish"),
+        ("missing", "exists", "exists", "publish"),
+        ("exists", "missing", "exists", "repair-tag"),
+        ("error", "missing", "missing", "abort"),
+        ("missing", "error", "missing", "abort"),
+    ],
+)
+def test_publication_plan_requires_both_remote_probes(
+    github: str, remote: str, local: str, expected: str
+) -> None:
+    mod = _load_check_version_sync()
+    assert (
+        mod.publication_plan(github_release=github, remote_tag=remote, local_tag=local)
+        == expected
+    )
+
+
+def test_release_probe_classifiers() -> None:
+    mod = _load_check_version_sync()
+    assert mod.classify_ls_remote(returncode=0, stdout="") == "missing"
+    assert (
+        mod.classify_ls_remote(returncode=0, stdout="abc\trefs/tags/v1\n") == "exists"
+    )
+    assert mod.classify_ls_remote(returncode=2, stdout="") == "error"
+    assert mod.classify_local_tag(returncode=0) == "exists"
+    assert mod.classify_local_tag(returncode=1) == "missing"
+    assert mod.classify_local_tag(returncode=128) == "error"
+    assert mod.classify_gh_release(returncode=0, stdout="ok", stderr="") == "exists"
+    assert (
+        mod.classify_gh_release(returncode=1, stdout="", stderr="release not found")
+        == "missing"
+    )
+    assert (
+        mod.classify_gh_release(returncode=1, stdout="", stderr="auth failed")
+        == "error"
+    )
+
+
 def test_version_bump_decision_rejects_non_semver() -> None:
     mod = _load_check_version_sync()
     with pytest.raises(ValueError, match="not X.Y.Z"):

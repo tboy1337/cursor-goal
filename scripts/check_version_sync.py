@@ -36,6 +36,13 @@ DECISION_RELEASE = "release"
 DECISION_UNCHANGED = "unchanged"
 DECISION_SKIP_EXISTS = "skip_exists"
 MAIN_REF = "refs/heads/main"
+PROBE_EXISTS = "exists"
+PROBE_MISSING = "missing"
+PROBE_ERROR = "error"
+PLAN_SKIP = "skip"
+PLAN_PUBLISH = "publish"
+PLAN_REPAIR_TAG = "repair-tag"
+PLAN_ABORT = "abort"
 
 
 def _string_version(value: object) -> str | None:
@@ -81,6 +88,76 @@ def parse_bool_flag(raw: str) -> bool:
     if normalized in {"0", "false", "no", "off", ""}:
         return False
     raise ValueError(f"invalid boolean {raw!r}")
+
+
+def classify_ls_remote(*, returncode: int, stdout: str) -> str:
+    """Classify ``git ls-remote --tags`` output for one tag."""
+    if returncode != 0:
+        LOG.warning("remote tag probe failed exit=%s", returncode)
+        return PROBE_ERROR
+    if stdout.strip():
+        LOG.info("remote tag probe exists")
+        return PROBE_EXISTS
+    LOG.info("remote tag probe missing")
+    return PROBE_MISSING
+
+
+def classify_local_tag(*, returncode: int) -> str:
+    """Classify ``git rev-parse --verify refs/tags/<tag>``."""
+    if returncode == 0:
+        LOG.info("local tag probe exists")
+        return PROBE_EXISTS
+    if returncode == 1:
+        LOG.info("local tag probe missing")
+        return PROBE_MISSING
+    LOG.warning("local tag probe failed exit=%s", returncode)
+    return PROBE_ERROR
+
+
+def classify_gh_release(*, returncode: int, stdout: str, stderr: str) -> str:
+    """Classify ``gh release view`` for one tag."""
+    if returncode == 0:
+        LOG.info("github release probe exists")
+        return PROBE_EXISTS
+    blob = f"{stdout}\n{stderr}"
+    if re.search(r"release not found|HTTP 404|Not Found", blob, re.IGNORECASE):
+        LOG.info("github release probe missing")
+        return PROBE_MISSING
+    LOG.warning("github release probe failed exit=%s", returncode)
+    return PROBE_ERROR
+
+
+def publication_plan(
+    *,
+    github_release: str,
+    remote_tag: str,
+    local_tag: str,
+) -> str:
+    """Decide how to publish from three independent probes.
+
+    Skip only when the GitHub release and the remote tag both exist.
+    A missing release is published even if a tag is already present.
+    A release without a remote tag is a tag repair. Any remote probe
+    error aborts so one failed lookup cannot skip or double-publish.
+    The local tag is recorded and does not override the two remote probes.
+    """
+    LOG.info(
+        "publication probes github=%s remote_tag=%s local_tag=%s",
+        github_release,
+        remote_tag,
+        local_tag,
+    )
+    if github_release == PROBE_EXISTS and remote_tag == PROBE_EXISTS:
+        LOG.info("publication plan skip (release and remote tag exist)")
+        return PLAN_SKIP
+    if PROBE_ERROR in {github_release, remote_tag}:
+        LOG.error("publication plan abort (remote probe error, local=%s)", local_tag)
+        return PLAN_ABORT
+    if github_release == PROBE_MISSING:
+        LOG.info("publication plan publish (github release missing)")
+        return PLAN_PUBLISH
+    LOG.info("publication plan repair-tag (release exists, remote tag missing)")
+    return PLAN_REPAIR_TAG
 
 
 def version_bump_decision(
