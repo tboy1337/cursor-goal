@@ -20,7 +20,12 @@ from cursor_goal.eval_evidence import (
     maybe_reject_broad_clear as _maybe_reject_broad_clear,
 )
 from cursor_goal.logging_config import get_logger
-from cursor_goal.models import audit_spawn_config_dict, spawn_config_dict
+from cursor_goal.models import (
+    audit_spawn_config_dict,
+    resolve_eval_model,
+    select_eval_task_model,
+    spawn_config_dict,
+)
 from cursor_goal.state import (
     CorruptGoalError,
     GoalLockTimeoutError,
@@ -300,6 +305,44 @@ def cmd_spawn_config(_argv: list[str]) -> int:
         config["readonly"],
     )
     print(json.dumps(config, separators=(",", ":")))
+    return 0
+
+
+def cmd_select_model(argv: list[str]) -> int:
+    """Print a Task model slug that is in ``--allowed``.
+
+    Used when Task rejects the spawn-config model. ``--allowed`` is the
+    comma-separated slug list from that error.
+    """
+    if len(argv) != 2 or argv[0] != "--allowed":
+        print(
+            "[goal-eval] Error: usage: eval select-model --allowed slug,slug",
+            file=sys.stderr,
+        )
+        return 1
+    allowed = [part.strip() for part in argv[1].split(",") if part.strip()]
+    if not allowed:
+        print(
+            "[goal-eval] Error: --allowed must list at least one model slug",
+            file=sys.stderr,
+        )
+        return 1
+    requested = resolve_eval_model()
+    selected = select_eval_task_model(requested, allowed)
+    logger.info(
+        "select-model requested=%s selected=%s allowed_count=%d",
+        requested,
+        selected,
+        len(allowed),
+    )
+    if selected is None:
+        print(
+            "[goal-eval] Error: requested evaluator model is not in the Task "
+            "allowlist; refusing to substitute another family",
+            file=sys.stderr,
+        )
+        return 1
+    print(selected)
     return 0
 
 
@@ -858,6 +901,7 @@ def cmd_eval(argv: list[str]) -> int:
         "prompt": cmd_prompt,
         "validate": cmd_validate,
         "spawn-config": cmd_spawn_config,
+        "select-model": cmd_select_model,
         "audit-prompt": cmd_audit_prompt,
         "audit-spawn-config": cmd_audit_spawn_config,
         "signal": cmd_signal,
@@ -884,7 +928,11 @@ def _print_help() -> int:
     print("  validate                          Run validation_command; persist output")
     print(
         "  spawn-config                      "
-        "Print JSON Task params (subagent_type/model/readonly)"
+        "Print JSON Task params (subagent_type/model/model_fallbacks/readonly)"
+    )
+    print(
+        "  select-model --allowed a,b        "
+        "Allowed slug; Grok falls back, other families do not"
     )
     print("  audit-prompt [--confirm]          Generate remaining-work auditor prompt")
     print(

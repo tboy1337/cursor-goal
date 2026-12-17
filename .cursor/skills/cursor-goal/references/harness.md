@@ -81,10 +81,12 @@ SPAWN=$(python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval spawn-c
 $SPAWN = py -3 -u "$env:USERPROFILE\.cursor\skills\cursor-goal\scripts\run_goal.py" eval spawn-config
 ```
 
-Example: `{"subagent_type":"goal-evaluator","model":"composer-2.5","readonly":true}`
+Example: `{"subagent_type":"goal-evaluator","model":"grok-4.7-low","model_fallbacks":["grok-4.7-low","grok-4.7-medium","grok-4.7-high","grok-4.7-xhigh"],"readonly":true}`
+
+Pass `subagent_type`, `model`, and `readonly` to Task. Those four slugs are Grok 4.7 at standard speed, from low effort through extra high. An explicit `*-fast` slug from spawn-config is passed on the first call. Do not invent one, and do not pass a bracket form. If Task rejects `model`, copy the slugs under `Allowed model slugs` into `eval select-model --allowed slug,slug` and retry once. For a Grok request that command keeps the requested slug when it is allowed, otherwise walks `model_fallbacks`, then the `*-fast` slugs, then `inherit`. Exit 1 means the explicit non-Grok override is unavailable; do not substitute another family.
 
 Auditor spawn is `eval audit-spawn-config` (same shell, different subcommand).
 
 ## Evaluator model
 
-`CURSOR_GOAL_EVAL_MODEL` must be `inherit` or a real Cursor model ID — `fast` is **not** a valid value (it is only a bracket option on a real model, e.g. `composer-2.5[fast=false]`); a legacy `fast` override is rejected: `eval spawn-config` falls back to the default, and `manage doctor` exits 1 until `CURSOR_GOAL_EVAL_MODEL` is unset or set to `inherit` or a real model ID. On legacy request-based Cursor plans without Max Mode, Task subagents may still run on a Cursor-selected model regardless of the requested `model` — spawn-config reflects the *requested* model, not a runtime guarantee.
+`CURSOR_GOAL_EVAL_MODEL` must be `inherit` or a real Cursor model ID — `fast` is **not** a valid value (it is only a bracket option on a real model, e.g. `composer-2.5[fast=false]`); a legacy `fast` override is rejected: `eval spawn-config` falls back to `grok-4.7-low`, and `manage doctor` exits 1 until `CURSOR_GOAL_EVAL_MODEL` is unset or set to `inherit` or a real model ID. On legacy request-based Cursor plans without Max Mode, Task subagents may still run on a Cursor-selected model regardless of the requested `model` — spawn-config reflects the *requested* model, not a runtime guarantee.

@@ -41,19 +41,19 @@ VERSION                            → ~/.cursor/skills/cursor-goal/VERSION
 |------|--------|-----------|
 | Worker | Session model | Skill + `goalKeeper` (`model: inherit`) |
 | Remaining-work auditor | Session model (`inherit`) | `goal-auditor` via `Task` |
-| Evaluator | `CURSOR_GOAL_EVAL_MODEL` or default `composer-2.5` | `goal-evaluator` via `Task` |
+| Evaluator | `CURSOR_GOAL_EVAL_MODEL` or default `grok-4.7-low` | `goal-evaluator` via `Task` |
 | Continuation | N/A (no LLM) | `stop` + `subagentStop` hooks (`followup_message`, documented, primary) + wake watchdog (`AGENT_GOAL_WAKE`, undocumented, best-effort) |
 
 Resolve Task spawn parameters from the harness (do not hardcode a premium model):
 
 ```bash
 python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval spawn-config
-# → {"subagent_type":"goal-evaluator","model":"composer-2.5","readonly":true}
+# → {"subagent_type":"goal-evaluator","model":"grok-4.7-low","model_fallbacks":["grok-4.7-low","grok-4.7-medium","grok-4.7-high","grok-4.7-xhigh"],"readonly":true}
 python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval audit-spawn-config
 # → {"subagent_type":"goal-auditor","model":"inherit","readonly":true}
 ```
 
-`fast` is **not** a valid Cursor `model` ID — it is only a bracket parameter on a real model (e.g. `composer-2.5[fast=false]`). Setting `CURSOR_GOAL_EVAL_MODEL=fast` is treated as a known-invalid legacy value: it logs a warning and falls back to the default rather than being passed through, and `manage doctor` hard-fails on it. On legacy request-based Cursor plans without Max Mode, Task subagents may still run on a Cursor-selected model regardless of the requested `model` — `spawn-config` reflects the *requested* model, not a runtime guarantee. See [Cursor subagents](https://cursor.com/docs/subagents.md).
+`fast` is **not** a valid Cursor `model` ID — it is only a bracket parameter on a real model (e.g. `composer-2.5[fast=false]`). Setting `CURSOR_GOAL_EVAL_MODEL=fast` is treated as a known-invalid legacy value: it logs a warning and falls back to the default rather than being passed through, and `manage doctor` hard-fails on it. Pass spawn-config `model` to Task as a plain slug. The default `grok-4.7-low` is low effort at standard speed. `grok-4.7-medium`, `grok-4.7-high`, and `grok-4.7-xhigh` are the other standard-speed efforts. If Task rejects a Grok slug, `eval select-model --allowed` walks those efforts, then the `*-fast` slugs, then `inherit`. A rejected non-Grok override exits 1 instead of switching family. The rejection lists `Allowed model slugs` one per line. Task rejects bracket parameters, and plugin agents ignore frontmatter `model:`. On Plus, and on the legacy Start plan, Grok 4.7 is fixed at medium effort and standard speed. If the worker session is also Grok 4.7, maker and checker share that base model; set `CURSOR_GOAL_EVAL_MODEL` to another plain model ID when a different family is required. On legacy request-based Cursor plans without Max Mode, Task subagents may still run on a Cursor-selected model regardless of the requested `model` — `spawn-config` reflects the *requested* model, not a runtime guarantee. See [Cursor subagents](https://cursor.com/docs/subagents.md).
 
 ## Environment Variables
 
@@ -65,7 +65,7 @@ python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval audit-spawn-con
 | `CURSOR_PLUGIN_ROOT` | Set by the Cursor plugin host for marketplace installs; skill/hook paths under the plugin tree |
 | `CURSOR_GOAL_SMOKE_BASE` | Absolute base directory for install-smoke / wake-smoke temp trees (avoids macOS `/var` → `/private/var` symlink doctor FAILs) |
 | `CURSOR_GOAL_PYTHON` | Absolute Python 3.11+ interpreter for marketplace/classic Windows `.cmd` launchers (required for reliable Teams marketplace on Windows) |
-| `CURSOR_GOAL_EVAL_MODEL` | Evaluator model slug for `eval spawn-config` (default `composer-2.5`; `fast` is a known-invalid legacy value that falls back to the default) |
+| `CURSOR_GOAL_EVAL_MODEL` | Evaluator model slug for `eval spawn-config` (default `grok-4.7-low`; `fast` is a known-invalid legacy value that falls back to the default) |
 | `CURSOR_GOAL_VALIDATE_TIMEOUT_SEC` | `eval validate` timeout in seconds (default 600; clamped to 25–3600). Invalid values fall back to 600 |
 | `CURSOR_GOAL_LOG` | Log level (`WARNING` default; invalid values fall back to WARNING). `last-stop-response.json` is always written on stop emit (redacted) |
 | `CURSOR_GOAL_LOG_FILE` | Optional durable log path, or `1`/`.` for `cursor-goal.log` under the data dir |
@@ -143,6 +143,11 @@ python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval validate
 EVAL_PROMPT=$(python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval prompt --work-summary "...")
 SPAWN=$(python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval spawn-config)
 # Cursor Task: subagent_type / model / readonly from SPAWN JSON + prompt=$EVAL_PROMPT
+# Default model is grok-4.7-low. Also valid: grok-4.7-medium, grok-4.7-high, grok-4.7-xhigh.
+# If Task rejects model, retry once with slugs from "Allowed model slugs":
+# eval select-model --allowed slug,slug
+# Exit 1: do not substitute another family.
+# Do not pass model_fallbacks or bracket parameters to Task.
 # Never use generalPurpose for evaluation.
 python3 -u ~/.cursor/skills/cursor-goal/scripts/run_goal.py eval parse-result --stdin <<'EOF'
 <subagent response>

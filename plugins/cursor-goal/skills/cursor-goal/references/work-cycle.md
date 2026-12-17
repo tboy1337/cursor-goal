@@ -29,7 +29,7 @@ For broad scope, the worker itself must spawn parallel `explore` Tasks (`thoroug
 
 When a validation command is configured, run `eval validate` **this turn** first. If it has not been run, the evaluator prompt instructs the checker to answer NO — do not skip validate and hope.
 
-Then generate the prompt and spawn config with the runner from `manage harness-cmd`, and spawn **Task** with `subagent_type`, `model`, and `readonly` from the spawn-config JSON, plus `prompt` set to the eval prompt text.
+Then generate the prompt and spawn config with the runner from `manage harness-cmd`, and spawn **Task** with `subagent_type`, `model`, and `readonly` from the spawn-config JSON, plus `prompt` set to the eval prompt text. The default model is `grok-4.7-low`. Pass an explicit `*-fast` slug from spawn-config on the first call. `model_fallbacks` lists the standard Grok 4.7 efforts from low through extra high. If Task rejects `model`, copy the slugs under `Allowed model slugs` into `eval select-model --allowed slug,slug` and retry once with the printed slug. If that command exits 1, do not substitute another family. Do not pass bracket parameters.
 
 Parse the result. **Prefer `--stdin` (especially on Windows)** so long evaluator text never hits argv length limits:
 

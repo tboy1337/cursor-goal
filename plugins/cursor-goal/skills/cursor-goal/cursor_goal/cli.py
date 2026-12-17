@@ -103,7 +103,7 @@ def _print_help() -> None:
     print("  eval <subcommand> [...]       Evaluator harness")
     print(
         "                                "
-        "(validate|spawn-config|prompt|parse-result|parse-audit|"
+        "(validate|spawn-config|select-model|prompt|parse-result|parse-audit|"
         "audit-prompt|audit-spawn-config|signal|check)"
     )
     print(

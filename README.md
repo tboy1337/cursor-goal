@@ -133,7 +133,7 @@ These commands are the **classic** install tree. For a Teams marketplace install
 
 ## Evaluator model
 
-The worker uses the session model. The remaining-work auditor does too (`inherit`). The evaluator defaults to `composer-2.5`.
+The worker uses the session model. The remaining-work auditor does too (`inherit`). The evaluator defaults to `grok-4.7-low` and also accepts `grok-4.7-medium`, `grok-4.7-high`, and `grok-4.7-xhigh`. If Task rejects a Grok slug, `eval select-model` may print another of those efforts, a `*-fast` slug, or `inherit`. If Task rejects an explicit non-Grok override, `eval select-model` exits 1 and does not switch family.
 
 ```bash
 export CURSOR_GOAL_EVAL_MODEL=gpt-5.3-codex

@@ -94,13 +94,13 @@ Doctor warns when validation uses shell mode. New goals default to `shell_ok=fal
 
 ## Task / evaluator model errors
 
-`CURSOR_GOAL_EVAL_MODEL` must be `inherit` or a real Cursor model ID (e.g. `composer-2.5`, `gpt-5.3-codex`) — see the [subagents model reference](https://cursor.com/docs/subagents.md#model-configuration). `fast` is **not** a model ID (it is only a bracket option on a real model, e.g. `composer-2.5[fast=false]`); setting it as the env var value is a known-invalid legacy setting that now logs a warning and silently falls back to the default (`composer-2.5`) rather than being honored:
+`CURSOR_GOAL_EVAL_MODEL` must be `inherit` or a real Cursor model ID. Standard-speed Grok 4.7 slugs are `grok-4.7-low` (the default), `grok-4.7-medium`, `grok-4.7-high`, and `grok-4.7-xhigh`. Other plain IDs such as `gpt-5.3-codex` are also accepted — see the [subagents model reference](https://cursor.com/docs/subagents.md#model-configuration). `fast` is **not** a model ID (it is only a bracket option on a real model, e.g. `composer-2.5[fast=false]`). A value that contains `[` or `]` is also rejected, because Task does not accept bracket parameters. Either setting logs a warning, falls back to the default (`grok-4.7-low`), and makes `manage doctor` exit 1. If Task rejects the requested slug, its error lists `Allowed model slugs` one per line. Pass those slugs to `eval select-model --allowed slug,slug`. For a Grok request it prints the requested slug, else a standard Grok 4.7 effort, else a `*-fast` slug, else `inherit` (Task accepts `inherit` even when the list omits it). A rejected non-Grok override makes the command exit 1 instead of switching family.
 
 ```bash
-export CURSOR_GOAL_EVAL_MODEL=composer-2.5
+export CURSOR_GOAL_EVAL_MODEL=grok-4.7-low
 ```
 
-On legacy request-based Cursor plans without Max Mode, Task subagents may still run on a Cursor-selected model regardless of the requested `model` — `eval spawn-config`'s output reflects the *requested* model, not a runtime guarantee. `manage doctor` hard-fails when `CURSOR_GOAL_EVAL_MODEL` is set to a known-invalid legacy value.
+On legacy request-based Cursor plans without Max Mode, Task subagents may still run on a Cursor-selected model regardless of the requested `model` — `eval spawn-config`'s output reflects the *requested* model, not the model Task ran. `manage doctor` prints that requested slug and hard-fails when `CURSOR_GOAL_EVAL_MODEL` is known-invalid. It does not inspect which model Task ran.
 
 ## Corrupt `goal.json`
 

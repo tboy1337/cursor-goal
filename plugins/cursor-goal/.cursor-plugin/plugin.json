@@ -1,6 +1,6 @@
 {
   "name": "cursor-goal",
-  "version": "5.2.0",
+  "version": "5.2.1",
   "description": "Codex-style /cursor-goal harness (maker!=checker; uses native CreateGoal/UpdateGoal when available)",
   "author": {
     "name": "tboy1337"

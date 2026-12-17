@@ -50,6 +50,7 @@ py -3 -u "$env:CURSOR_PLUGIN_ROOT\skills\cursor-goal\scripts\run_goal.py" <comma
 | `manage create\|status\|doctor\|harness-cmd\|native-on\|pause\|resume\|update\|blocked\|done\|clear` | Goal state lifecycle |
 | `eval validate` | Run `validation_command`; persist output for prompts |
 | `eval spawn-config` | JSON Task params for the evaluator (`goal-evaluator` + model) |
+| `eval select-model --allowed a,b` | Pick a Task slug when Task rejects `model` |
 | `eval prompt [--work-summary "..."]` | Generate evaluator prompt from goal.json |
 | `eval parse-result --stdin` / `@file` / `"<short>"` | Parse YES/NO; auto-record YES-bound signal (prefer `--stdin` on Windows) |
 | `eval audit-spawn-config` | JSON Task params for the remaining-work auditor (`goal-auditor` + inherit) |
@@ -128,6 +129,17 @@ py -3 -u "$env:CURSOR_PLUGIN_ROOT\skills\cursor-goal\scripts\run_goal.py" <comma
      edits; broad goals also need confirm-pass CLEAR)
 4. Capture eval prompt + spawn-config (OS-appropriate Shell; do not rely on bash-only $())
 5. Task(subagent_type, model, readonly from SPAWN JSON, prompt=EVAL_PROMPT)
+   Pass the plain slug from spawn-config on the first Task call, including
+   an explicit `*-fast` override. Default is `grok-4.7-low`.
+   `grok-4.7-medium`, `grok-4.7-high`, and `grok-4.7-xhigh` are the other
+   standard-speed efforts. Do not invent a `*-fast` slug or pass a bracket form.
+   If Task rejects the slug, copy the slugs under `Allowed model slugs`
+   into `eval select-model --allowed slug,slug` and retry Task once with
+   the printed model. For a Grok request that is the requested slug when
+   allowed, otherwise low, then medium, high, extra high, then Fast, then
+   inherit. Pass a printed `inherit` to Task; Task accepts it when the
+   allowlist omits it. If select-model exits 1, the explicit non-Grok
+   override is unavailable. Do not replace that override with a Grok slug.
    Never use generalPurpose for evaluation. Never omit spawn-config.
    Do not spawn the evaluator if validation_command is set but validate was
    not run this turn (the prompt will force NO). Do not spawn the evaluator
@@ -144,9 +156,9 @@ Do **not** invoke Plan Mode, `/ce-plan`, `/review`, `/review-bugbot`, `/review-s
 ## Platform Notes (Cursor)
 
 - **Worker model:** session / `inherit` (this agent).
-- **Evaluator model:** from `eval spawn-config` (default `composer-2.5`; override with `CURSOR_GOAL_EVAL_MODEL`).
+- **Evaluator model:** from `eval spawn-config` (default `grok-4.7-low`). Standard-speed overrides: `grok-4.7-medium`, `grok-4.7-high`, `grok-4.7-xhigh`. If Task rejects the slug, pass its `Allowed model slugs` list to `eval select-model --allowed`. Exit 1 means do not switch the explicit override to another family.
 - **Auditor model:** `inherit` (fresh context, same as the session) via `eval audit-spawn-config`.
-- **Subagent tool:** `Task` — spawn `goal-auditor` then `goal-evaluator` with the matching spawn-config params.
+- **Subagent tool:** `Task` — spawn `goal-auditor` then `goal-evaluator` with the matching spawn-config params. The evaluator `model` is a plain slug.
 - **Stop hook (primary when native is off, documented):** Cursor `hooks.json` → `stop_hook.py` (Unix) or `stop_hook.cmd` (Windows) returns `followup_message`. Prefer in-turn evaluation. Windows uses a cmd launcher + stdout drain delay to mitigate Cursor's capture race. Marketplace installs register both launchers; singleflight + a `generation_id` dedupe stamp prevent double followups / double-charged turns. When `manage status` shows `Native continuation: true`, worker `stop` emits `{}` — CreateGoal owns keep-going.
 - **subagentStop hook (documented, race-free):** the same script is registered for `subagentStop` scoped to `goal-evaluator` and `goal-auditor` (`matcher`). Evaluator finished → `eval parse-result`. Auditor finished → `eval parse-audit`. It never calls `manage done` itself — only the worker does, after parsing both verdicts. **Keep this even when native continuation is on.**
 - **Native continuation:** probe CreateGoal. `/cursor-goal` → CreateGoal once then `manage create --native`, and require the line `Native continuation: true` (`manage status` prints `Native continuation: true` or `false`). `--no-native` forces hooks + wake. If create omitted `--native` and CreateGoal then succeeds, `manage native-on`. Cursor's `/goal` is not this harness — do not intercept it. Done order: CLEAR+YES → `manage done` → `UpdateGoal complete`. `CURSOR_GOAL_NATIVE=0` ignores `--native` and refuses `native-on`.

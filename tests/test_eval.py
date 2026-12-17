@@ -455,8 +455,55 @@ def test_eval_spawn_config_default(
     assert code == 0
     data = json.loads(out.strip())
     assert data["subagent_type"] == "goal-evaluator"
-    assert data["model"] == "composer-2.5"
+    assert data["model"] == "grok-4.7-low"
+    assert data["model_fallbacks"] == [
+        "grok-4.7-low",
+        "grok-4.7-medium",
+        "grok-4.7-high",
+        "grok-4.7-xhigh",
+    ]
     assert data["readonly"] is True
+
+
+def test_eval_select_model_uses_available_grok_effort(
+    goal_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CURSOR_GOAL_EVAL_MODEL", "grok-4.7-low")
+    code, out, _err = run_cli(
+        "eval",
+        "select-model",
+        "--allowed",
+        "grok-4.7-high,grok-4.7-xhigh,inherit",
+    )
+    assert code == 0
+    assert out.strip() == "grok-4.7-high"
+
+
+def test_eval_select_model_refuses_other_family(
+    goal_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CURSOR_GOAL_EVAL_MODEL", "gpt-5.3-codex")
+    code, out, err = run_cli(
+        "eval",
+        "select-model",
+        "--allowed",
+        "grok-4.7-high,inherit",
+    )
+    assert code == 1
+    assert out.strip() == ""
+    assert "another family" in err
+
+
+def test_eval_select_model_requires_allowed(goal_home: Path) -> None:
+    code, _out, err = run_cli("eval", "select-model")
+    assert code == 1
+    assert "select-model" in err
+
+
+def test_eval_select_model_rejects_empty_allowlist(goal_home: Path) -> None:
+    code, _out, err = run_cli("eval", "select-model", "--allowed", " , ")
+    assert code == 1
+    assert "at least one" in err
 
 
 def test_eval_spawn_config_override(
@@ -477,7 +524,7 @@ def test_eval_spawn_config_empty_env_falls_back(
     code, out, _err = run_cli("eval", "spawn-config")
     assert code == 0
     data = json.loads(out.strip())
-    assert data["model"] == "composer-2.5"
+    assert data["model"] == "grok-4.7-low"
 
 
 def test_eval_spawn_config_legacy_fast_falls_back(
@@ -488,7 +535,7 @@ def test_eval_spawn_config_legacy_fast_falls_back(
     code, out, _err = run_cli("eval", "spawn-config")
     assert code == 0
     data = json.loads(out.strip())
-    assert data["model"] == "composer-2.5"
+    assert data["model"] == "grok-4.7-low"
 
 
 def test_eval_check_no_signal_and_ok(goal_home: Path) -> None:

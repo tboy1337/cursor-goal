@@ -49,7 +49,7 @@ After a successful install, **restart Cursor** (or reload hooks) so `hooks.json`
 | `~/.cursor/skills/cursor-goal/scripts/wake_loop.sh` | Unix/macOS wake launcher (best-effort supplement while pursuing; `manage doctor` / `manage status` still hard-fail if wake is enabled and not ready — see [known-limitations.md](known-limitations.md)). Agents may also call `run_goal.py wake loop` directly |
 | `~/.cursor/skills/cursor-goal/VERSION` | Installed package version stamp |
 | `~/.cursor/agents/goalKeeper.md` | Worker agent (`model: inherit`) |
-| `~/.cursor/agents/goal-evaluator.md` | Readonly evaluator (`model: composer-2.5` default) |
+| `~/.cursor/agents/goal-evaluator.md` | Readonly evaluator (`model: grok-4.7-low` default) |
 | `~/.cursor/agents/goal-auditor.md` | Readonly remaining-work auditor (`model: inherit`) |
 | `~/.cursor/hooks.json` | `stop` **and** `subagentStop` (`matcher: goal-evaluator` and `matcher: goal-auditor`) hook registration, both using the same launcher. Unix: `<absolute-python> -u …/stop_hook.py`. Windows: absolute `…/stop_hook.cmd` (cmd launcher). `loop_limit: null`, `timeout: 30`. Prior `hooks.json` is copied under `~/.cursor-goal/backups/hooks/` |
 | `~/.cursor-goal/data/` | Runtime state (`goal.json`, `goal-eval-done`) — trusted-user local state (≡ shell trust) |
@@ -59,7 +59,7 @@ Override data directory with `CURSOR_GOAL_DATA` (must be an absolute path; relat
 
 Override the resolved skill root (where `scripts/run_goal.py` is expected) with `CURSOR_GOAL_HOME` (must be an absolute path). This takes priority over both the package-parent layout check and `CURSOR_PLUGIN_ROOT` — use it when you've placed the skill tree somewhere other than `~/.cursor/skills/cursor-goal` or a marketplace plugin cache path. Most installs never need to set this; it exists for custom layouts and CI fixtures. `manage harness-cmd` prints the currently resolved `skill_root` (and this env var's raw value) so you can confirm which path won.
 
-Override evaluator model with `CURSOR_GOAL_EVAL_MODEL` (default `composer-2.5`; must be `inherit` or a real [Cursor model ID](https://cursor.com/docs/subagents.md#model-configuration) — `fast` is not one). See [platform-compatibility.md](platform-compatibility.md).
+Override evaluator model with `CURSOR_GOAL_EVAL_MODEL` (default `grok-4.7-low`; must be `inherit` or a real [Cursor model ID](https://cursor.com/docs/subagents.md#model-configuration) — `fast` is not one). See [platform-compatibility.md](platform-compatibility.md).
 
 On upgrade, the previous skill tree (including a leftover `~/.cursor/skills/goal` from v4) is copied to `~/.cursor-goal/backups/` and the old user `goal` skill is **deleted**. Keep count is **1**. If hook merge fails after files are copied, the installer restores from that backup automatically when a manifest exists. If `manage doctor` fails after a successful copy, the installer does **not** roll back — fix the FAIL lines and re-run doctor, or restore from the printed `~/.cursor-goal/backups/.last-install-manifest.json` snapshot. Sibling `~/.cursor/skills/goal.bak.*` folders from older installers are migrated off the skills root so they do not appear in Customize → Skills.
 
@@ -67,10 +67,10 @@ On upgrade, the previous skill tree (including a leftover `~/.cursor/skills/goal
 
 ### Install from a tagged release
 
-Package version **5.2.0** pins the clone branch below. Use it when tag `v5.2.0` exists on [GitHub Releases](https://github.com/tboy1337/cursor-goal/releases). If `git clone --branch` fails, clone `main` with the Quick install steps above ([release.md](release.md)).
+Package version **5.2.1** pins the clone branch below. Use it when tag `v5.2.1` exists on [GitHub Releases](https://github.com/tboy1337/cursor-goal/releases). If `git clone --branch` fails, clone `main` with the Quick install steps above ([release.md](release.md)).
 
 ```bash
-git clone --branch v5.2.0 https://github.com/tboy1337/cursor-goal.git
+git clone --branch v5.2.1 https://github.com/tboy1337/cursor-goal.git
 cd cursor-goal
 ./scripts/install-goal.sh   # or install-goal.ps1 on Windows
 ```
@@ -98,7 +98,7 @@ py -3 -u "$env:USERPROFILE\.cursor\skills\cursor-goal\scripts\run_goal.py" manag
 ```
 
 Expected status: `[goal] No active goal.`  
-Expected spawn-config: JSON with `"subagent_type":"goal-evaluator"` and `"model":"composer-2.5"` (unless overridden).  
+Expected spawn-config: JSON with `"subagent_type":"goal-evaluator"`, `"model":"grok-4.7-low"`, and `model_fallbacks` listing `grok-4.7-low`, `grok-4.7-medium`, `grok-4.7-high`, and `grok-4.7-xhigh` (unless `model` is overridden).  
 Expected audit-spawn-config: JSON with `"subagent_type":"goal-auditor"` and `"model":"inherit"`.  
 Doctor should print `Doctor: OK`. A successful installer run already did this; re-run doctor when diagnosing stalls.
 
