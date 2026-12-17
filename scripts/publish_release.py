@@ -44,8 +44,10 @@ def _repo_root() -> Path:
 
 
 def _run(cmd: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run a fixed argv list. Callers pass git, gh, or python, never a shell."""
     LOG.info("run %s", cmd)
-    return subprocess.run(
+    # Argv is built in this file (git, gh, python -m build), not user input.
+    return subprocess.run(  # nosec B603
         cmd,
         cwd=cwd,
         check=False,
