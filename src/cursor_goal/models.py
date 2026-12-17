@@ -118,7 +118,8 @@ def select_eval_task_model(requested: str, allowed: Sequence[str]) -> str | None
             _log_selected_task_model(requested, candidate, allowed_set)
             return candidate
     logger.warning(
-        "eval task model requested=%s matched no Grok slug in allowed=%s; using inherit",
+        "eval task model requested=%s matched no Grok slug in allowed=%s; "
+        "using inherit",
         requested,
         sorted(allowed_set),
     )

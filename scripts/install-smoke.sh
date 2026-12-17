@@ -107,7 +107,14 @@ echo "[install-smoke] VERSION=$VERSION"
 
 RUN_GOAL="$HOME/.cursor/skills/cursor-goal/scripts/run_goal.py"
 echo "[install-smoke] Running manage status..."
-"$SMOKE_PY" -u "$RUN_GOAL" manage status | grep -Eq "No active goal"
+status_out="$("$SMOKE_PY" -u "$RUN_GOAL" manage status)"
+case "$status_out" in
+  *"No active goal"*) ;;
+  *)
+    echo "[install-smoke] expected no active goal, got: $status_out" >&2
+    exit 1
+    ;;
+esac
 
 echo "[install-smoke] Running manage doctor..."
 "$SMOKE_PY" -u "$RUN_GOAL" manage doctor

@@ -31,7 +31,7 @@ When you invoke the runner or parse input, read [references/harness.md](referenc
 |---------|---------|
 | `parse "<input>"` | Parse `/cursor-goal` input → JSON |
 | `manage create\|status\|doctor\|harness-cmd\|native-on\|pause\|resume\|update\|blocked\|done\|clear` | Goal state lifecycle (`create` flags include `--native` and `--no-native`) |
-| `eval validate\|spawn-config\|select-model\|prompt\|parse-result\|parse-audit\|audit-prompt\|audit-spawn-config\|signal\|check` | Evaluator / remaining-work auditor harness (`audit-prompt --confirm` / `parse-audit --confirm` for broad goals; `select-model` when Task rejects the evaluator slug) |
+| `eval validate\|spawn-config\|select-model\|prompt\|parse-result\|parse-audit\|audit-prompt\|audit-spawn-config\|signal\|check` | Evaluator and auditor (`--confirm` on broad goals) |
 | `stop` | Stop **and** subagentStop hook (stdin JSON → stdout JSON; dispatches on payload shape) |
 | `wake arm\|tick\|disarm\|status\|loop` | Wake watchdog (shell notify sentinel) |
 
@@ -99,9 +99,9 @@ Aliases for clear: `stop`, `off`, `reset`, `cancel`
 | Evaluator | `CURSOR_GOAL_EVAL_MODEL` or default `grok-4.7-low` | `Task` → `goal-evaluator` |
 | Remaining-work auditor | session model (`inherit`) | `Task` → `goal-auditor` |
 
-Always resolve Task params with `eval spawn-config` and `eval audit-spawn-config` (shell in [references/harness.md](references/harness.md)). Pass that `model` slug on the first Task call. It may be any standard Grok 4.7 effort (`grok-4.7-low`, `grok-4.7-medium`, `grok-4.7-high`, `grok-4.7-xhigh`) or an explicit `*-fast` override such as `grok-4.7-low-fast`. Do not invent a `*-fast` slug or pass bracket parameters. If Task rejects the slug, copy the slugs under `Allowed model slugs` into `eval select-model --allowed slug,slug` and retry once with the printed model. If that command exits 1, the explicit non-Grok override is unavailable: do not replace it with a Grok slug. A printed `inherit` is the Grok fallback and is passed to Task. The evaluator default is Grok 4.7. Set `CURSOR_GOAL_EVAL_MODEL` to another plain model ID when the checker must be a different family from the worker.
+Pass spawn-config `model` on the first Task call. On rejection, follow [references/harness.md](references/harness.md) (`eval select-model --allowed`, one retry). Exit 1 does not switch family.
 
-Never evaluate with `generalPurpose` or the same Task call as the worker. Never use `generalPurpose` for the remaining-work auditor — spawn `goal-auditor` from `eval audit-spawn-config`. `CURSOR_GOAL_EVAL_MODEL` must be `inherit` or a real Cursor model ID (`fast` is not valid; `manage doctor` exits 1 until it is unset or corrected).
+Never evaluate with `generalPurpose`. Spawn `goal-auditor` from `eval audit-spawn-config`. `CURSOR_GOAL_EVAL_MODEL` must be `inherit` or a real model ID (`fast` is invalid; `manage doctor` exits 1).
 
 ## Working Toward the Goal
 
