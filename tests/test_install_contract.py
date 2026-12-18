@@ -659,17 +659,59 @@ def test_pip_audit_scopes_to_this_project_not_the_environment() -> None:
     assert rel.count("pip-audit -r scripts/pip-audit-requirements.txt") == 3
 
 
+def _load_publish_release_notes(root: Path, tag: str) -> str:
+    """Import publish_release.py and return its notes for *tag*."""
+    spec = importlib.util.spec_from_file_location(
+        "publish_release_under_test",
+        root / "scripts" / "publish_release.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["publish_release_under_test"] = module
+    spec.loader.exec_module(module)
+    notes = module._release_notes(tag)
+    assert isinstance(notes, str)
+    return notes
+
+
+def _release_notes_for_tag(tag: str) -> str:
+    """Load publish_release with scripts/ on the path and return notes for *tag*."""
+    root = Path(__file__).resolve().parents[1]
+    script_dir = str(root / "scripts")
+    inserted = script_dir not in sys.path
+    if inserted:
+        sys.path.insert(0, script_dir)
+    try:
+        return _load_publish_release_notes(root, tag)
+    finally:
+        if inserted:
+            sys.path.remove(script_dir)
+
+
 def test_ci_publishes_through_publish_release_script() -> None:
-    """CI and the tag workflow upload with scripts/publish_release.py."""
+    """CI and the tag workflow publish notes and the git tag, with no pip dist."""
     root = Path(__file__).resolve().parents[1]
     ci = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     rel = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    project = (root / "pyproject.toml").read_text(encoding="utf-8")
     assert "python scripts/publish_release.py --plan-only" in ci
-    assert "python scripts/publish_release.py --build-only" in ci
-    assert "python scripts/publish_release.py --dist-ready" in ci
-    assert "python scripts/publish_release.py --dist-ready" in rel
-    assert "gh release create" not in ci
-    assert "gh release create" not in rel
+    assert "run: python scripts/publish_release.py\n" in ci
+    assert "run: python scripts/publish_release.py\n" in rel
+    for workflow in (ci, rel):
+        assert "--build-only" not in workflow
+        assert "--dist-ready" not in workflow
+        assert "python -m build" not in workflow
+        assert "actions/attest" not in workflow
+        assert ".whl" not in workflow
+        assert "gh release create" not in workflow
+    assert '\n  "build",\n' not in project
+    notes = _release_notes_for_tag("v9.9.9")
+    assert ".whl" not in notes
+    assert "sdist" not in notes
+    assert "clone `--branch v9.9.9`" in notes
+    assert "install-goal.sh" in notes
+    assert "install-goal.ps1" in notes
+    assert "docs/install.md" in notes
 
 
 def test_ci_publish_survives_a_later_push() -> None:

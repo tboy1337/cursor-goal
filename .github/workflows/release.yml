@@ -11,9 +11,6 @@ concurrency:
 
 permissions:
   contents: write
-  id-token: write
-  attestations: write
-  artifact-metadata: write
 
 jobs:
   unix-gate:
@@ -33,10 +30,8 @@ jobs:
       - name: Unix install smoke
         run: bash scripts/install-smoke.sh
 
-      - name: Install build tools
-        run: |
-          pip install -e ".[dev]"
-          pip install build
+      - name: Install package
+        run: pip install -e ".[dev]"
 
       - name: Version sync
         run: python scripts/check_version_sync.py
@@ -91,21 +86,6 @@ jobs:
 
       - name: Blinter
         run: python -m blinter . --fail-on style --no-config
-
-      - name: Build sdist and wheel
-        run: python -m build
-
-      - name: Checksums
-        run: |
-          cd dist
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Upload dist artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-dist
-          path: dist/*
 
   windows-gate:
     name: Windows smoke and Pester (${{ matrix.shell }})
@@ -228,22 +208,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
-      id-token: write
-      attestations: write
-      artifact-metadata: write
     steps:
       - uses: actions/checkout@v7
-
-      - name: Download dist artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: release-dist
-          path: dist
-
-      - name: Generate build provenance attestation
-        uses: actions/attest@v4
-        with:
-          subject-path: "dist/*.whl,dist/*.tar.gz"
 
       - uses: actions/setup-python@v7
         with:
@@ -252,4 +218,4 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python scripts/publish_release.py --dist-ready
+        run: python scripts/publish_release.py

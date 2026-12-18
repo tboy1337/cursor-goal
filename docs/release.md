@@ -2,7 +2,7 @@
 
 Checklist for cutting a tagged GitHub Release (`vX.Y.Z`).
 
-Current package version is **5.2.1**. The public GitHub tag for this release is **`v5.2.1`**. After tagging, the install doc pin works with `git clone --branch v5.2.1`.
+Current package version is **5.2.2**. The public GitHub tag for this release is **`v5.2.2`**. After tagging, the install doc pin works with `git clone --branch v5.2.2`.
 
 ## Manual Cursor IDE smoke (before pushing a version bump)
 
@@ -61,15 +61,9 @@ Non-IDE wake smoke: `python scripts/wake-smoke.py` (also run by `scripts/verify.
    git push origin main
    ```
 
-6. [CI](../.github/workflows/ci.yml) compares this push’s `pyproject.toml` version to `github.event.before`. `scripts/publish_release.py --plan-only` probes the GitHub release, the remote tag, and the local tag. When all CI jobs are green and that plan is not `skip`, the **Publish GitHub Release** job runs `scripts/publish_release.py --build-only`, attests the wheel and sdist, then runs `scripts/publish_release.py --dist-ready` (that creates the git tag so `git clone --branch vX.Y.Z` works). A later green push of the same version still publishes if the bump run was cancelled or failed before the release existed. `GITHUB_TOKEN` cannot start a second workflow by pushing a tag, so publish happens in the same CI run. Test jobs cancel when a newer push starts; the publish job does not.
+6. [CI](../.github/workflows/ci.yml) compares this push’s `pyproject.toml` version to `github.event.before`. `scripts/publish_release.py --plan-only` probes the GitHub release, the remote tag, and the local tag. When all CI jobs are green and that plan is not `skip`, the **Publish GitHub Release** job runs `scripts/publish_release.py`. That creates the GitHub Release and the git tag so `git clone --branch vX.Y.Z` works. Release notes point at the clone and the installer. GitHub attaches its automatic source archive for the tag. A later green push of the same version still publishes if the bump run was cancelled or failed before the release existed. `GITHUB_TOKEN` cannot start a second workflow by pushing a tag, so publish happens in the same CI run. Test jobs cancel when a newer push starts; the publish job does not.
 
-   **Fallback:** a human `git tag -a vX.Y.Z -m "cursor-goal vX.Y.Z"` + `git push origin vX.Y.Z` still runs [release.yml](../.github/workflows/release.yml), which uploads with `scripts/publish_release.py --dist-ready`. The tag must equal `v` + package version exactly.
-
-   Verify a downloaded artifact's provenance after release:
-
-   ```bash
-   gh attestation verify cursor_goal-X.Y.Z-py3-none-any.whl --owner tboy1337
-   ```
+   **Fallback:** a human `git tag -a vX.Y.Z -m "cursor-goal vX.Y.Z"` + `git push origin vX.Y.Z` still runs [release.yml](../.github/workflows/release.yml), which publishes with `scripts/publish_release.py`. The tag must equal `v` + package version exactly.
 
 Pushes to `testing` and pull requests do not publish. A push to `main` whose version already has a GitHub Release does not publish again. A forgotten `__init__.py` / pin bump still fails `check_version_sync.py` in CI, so there is no release.
 

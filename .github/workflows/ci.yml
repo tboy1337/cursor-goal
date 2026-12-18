@@ -14,9 +14,6 @@ on:
 # exceed workflow-level, so write is declared here and restricted per job).
 permissions:
   contents: write
-  id-token: write
-  attestations: write
-  artifact-metadata: write
 
 jobs:
   harness:
@@ -283,33 +280,14 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
-      id-token: write
-      attestations: write
-      artifact-metadata: write
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
-
-      - name: Install build tools
-        run: pip install -e ".[dev]"
-
-      - name: Build release artifacts
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python scripts/publish_release.py --build-only
-
-      - name: Generate build provenance attestation
-        if: hashFiles('dist/*.whl') != ''
-        uses: actions/attest@v4
-        with:
-          subject-path: "dist/*.whl,dist/*.tar.gz"
 
       - name: Publish GitHub Release
-        if: hashFiles('dist/*.whl') != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python scripts/publish_release.py --dist-ready
+        run: python scripts/publish_release.py

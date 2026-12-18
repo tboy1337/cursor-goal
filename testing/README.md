@@ -10,7 +10,7 @@ continuation, and subagent `Task` behavior cannot be fully exercised by
 
 ## Continuation protocol these tests assume
 
-The current harness (package 5.2.1) continuation story is:
+The current harness (package 5.2.2) continuation story is:
 
 1. **Native CreateGoal / UpdateGoal when those tools exist.** `manage create --native` prints `Native continuation: true`. Wake and worker `stop` followups stay off. `--no-native` (or `CURSOR_GOAL_NATIVE=0`) keeps hooks + wake. `manage native-on` records native continuation after a create that omitted `--native`.
 2. **`stop` hook (documented, primary when native is off).** Fires at the end of every agent turn; `followup_message` re-prompts the worker. Sequential dual hook entries (marketplace ships both a `cmd` and a `python3` entry) are deduped by `generation_id` so a turn is never double-charged.
